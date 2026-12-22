@@ -208,3 +208,92 @@ test('manual start with auto enabled measures unranked candidates after loss', a
   await monitor.tick();
   assert.deepEqual(selected, ['first', 'fastest']);
 });
+
+test('healthy VPN stays silent for five minutes and an incident resets the deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000000 });
+  const checks = [];
+  const { monitor, calls, selected } = setup(
+    { a: 5, b: 10 },
+    { intervalMs: undefined, onCheck: (c) => checks.push(c) },
+  );
+  t.after(() => monitor.stop());
+  await monitor.start();
+  assert.equal(checks.at(-1).nextAt - Date.now(), 300000);
+  calls.length = 0;
+  t.mock.timers.tick(299999);
+  await nextTurn();
+  assert.deepEqual(calls, []);
+  t.mock.timers.tick(1);
+  await nextTurn();
+  assert.deepEqual(calls, ['a']);
+  t.mock.timers.tick(180000);
+  await Promise.all([monitor.incident('dial'), monitor.incident('dial'), monitor.incident('stall')]);
+  assert.equal(checks.at(-1).kind, 'incident');
+  assert.equal(checks.at(-1).nextAt - Date.now(), 300000);
+  await monitor.incident('dial');
+  assert.deepEqual(calls, ['a', 'a']);
+  t.mock.timers.tick(120000);
+  await nextTurn();
+  assert.deepEqual(calls, ['a', 'a']);
+  assert.deepEqual(selected, ['a']);
+  monitor.stop();
+  await monitor.incident('network');
+  t.mock.timers.tick(900000);
+  await nextTurn();
+  assert.equal(calls.length, 2);
+});
+
+test('a passive signal triggers rapid confirmation and fresh measurements of every alternative', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000000 });
+  const { monitor, values, selected, calls } = setup(
+    { a: 5, b: 15, c: 30, d: -1 },
+    { intervalMs: undefined },
+  );
+  t.after(() => monitor.stop());
+  await monitor.start();
+  Object.assign(values, { a: -1, b: 20, c: 15, d: 8 });
+  calls.length = 0;
+  await monitor.incident('stall');
+  assert.equal(monitor.snapshot().phase, 'degraded');
+  await monitor.incident('network');
+  assert.deepEqual(calls, ['a']);
+  t.mock.timers.tick(999);
+  await nextTurn();
+  assert.deepEqual(selected, ['a']);
+  t.mock.timers.tick(1);
+  await nextTurn();
+  assert.deepEqual(selected, ['a', 'd']);
+  assert.deepEqual(calls, ['a', 'a', 'b', 'c', 'd']);
+  assert.equal(monitor.snapshot().phase, 'online');
+});
+
+test('transient failure stays on the same server and network restoration bypasses offline backoff', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000000 });
+  const checks = [];
+  const { monitor, values, selected } = setup(
+    { a: 5, b: 10 },
+    { intervalMs: undefined, onCheck: (c) => checks.push(c) },
+  );
+  t.after(() => monitor.stop());
+  await monitor.start();
+  values.a = [-1, 8];
+  await monitor.incident('dial');
+  t.mock.timers.tick(1000);
+  await nextTurn();
+  assert.equal(monitor.snapshot().phase, 'online');
+  assert.deepEqual(selected, ['a']);
+  values.a = values.b = -1;
+  await monitor.incident('network');
+  t.mock.timers.tick(1000);
+  await nextTurn();
+  assert.equal(monitor.snapshot().phase, 'offline');
+  for (const ms of [5000, 10000, 20000]) {
+    assert.equal(checks.at(-1).nextAt - Date.now(), ms);
+    t.mock.timers.tick(ms);
+    await nextTurn();
+  }
+  values.b = 17;
+  await monitor.incident('network');
+  assert.deepEqual(selected, ['a', 'b']);
+  assert.equal(checks.at(-1).nextAt - Date.now(), 300000);
+});

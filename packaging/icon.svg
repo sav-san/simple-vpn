@@ -1,15 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <defs>
     <linearGradient id="tile" x2="0" y2="1">
-      <stop stop-color="#303030"/>
-      <stop offset="1" stop-color="#0a0a0a"/>
+      <stop stop-color="#343434"/>
+      <stop offset="1" stop-color="#0b0b0b"/>
     </linearGradient>
-    <linearGradient id="fold" x2="0.6" y2="1">
-      <stop stop-color="#e0e0e0"/>
-      <stop offset="1" stop-color="#707070"/>
+    <linearGradient id="rim" x2="0.35" y2="1">
+      <stop stop-color="#606060"/>
+      <stop offset="1" stop-color="#2a2a2a"/>
     </linearGradient>
+    <linearGradient id="tunnel" x2="0.4" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dedede"/>
+    </linearGradient>
+    <path id="route" d="M182 58H104C58 58 55 107 98 119L158 137C201 149 198 198 152 198H74"/>
   </defs>
-  <rect x="5" y="5" width="246" height="246" rx="56" fill="url(#tile)" stroke="#545454" stroke-width="4"/>
-  <path d="M37 57h46l63 148h-45z" fill="url(#fold)"/>
-  <path d="M172 57h47l-70 148h-48zM119 57h28l-29 61-13-31z" fill="#fafafa"/>
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#tile)" stroke="url(#rim)" stroke-width="4"/>
+  <g fill="none" stroke-linecap="round">
+    <use href="#route" stroke="url(#tunnel)" stroke-width="42"/>
+    <use href="#route" stroke="#1b1b1b" stroke-width="9"/>
+  </g>
+  <g fill="#1b1b1b">
+    <circle cx="182" cy="58" r="10"/>
+    <circle cx="74" cy="198" r="10"/>
+  </g>
 </svg>

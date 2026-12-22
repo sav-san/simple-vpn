@@ -1,10 +1,11 @@
 param([Parameter(Mandatory)][ValidateSet("Install","Upgrade","Remove")][string]$Mode)
 $ErrorActionPreference = 'Stop'
-$name = 'VPN Tester - Network'
 $root = $PSScriptRoot
 $exe = Join-Path $root 'node.exe'
 $script = Join-Path $root 'service.js'
 $base = Split-Path $root -Parent
+# Preserve the task's original identity and permissions on in-place upgrades.
+$name = if ((Split-Path $base -Leaf) -eq 'VPN Tester') { 'VPN Tester - Network' } else { 'SimpleVPN - Network' }
 $control = Join-Path $root 'control'
 $private = Join-Path $root 'private'
 $session = Join-Path $control 'session.json'
@@ -37,13 +38,16 @@ function Stop-NetworkTask($task) {
     # Stop an orphaned core only from this installation. Recheck paths by
     # process ID because the old worker may have exited during enumeration.
     $paths = @($exe,(Join-Path $root 'core\sing-box.exe'))
-    if ($Mode -eq 'Remove') { $paths += (Join-Path $base 'VPN Tester.exe') }
+    if ($Mode -eq 'Remove') {
+        $paths += (Join-Path $base 'SimpleVPN.exe')
+        $paths += (Join-Path $base 'VPN Tester.exe')
+    }
     $processes = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -in $paths }
     foreach ($proc in $processes) {
         $item = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
         if ($item -and $item.Path -eq $proc.ExecutablePath -and !$item.HasExited) {
             $item.Kill()
-            if (!$item.WaitForExit(5000)) { throw 'VPN Tester worker did not exit' }
+            if (!$item.WaitForExit(5000)) { throw 'SimpleVPN worker did not exit' }
         }
     }
 }
@@ -52,7 +56,7 @@ if ($Mode -ne 'Install') {
     $old = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
     if ($old -and (@($old.Actions).Count -ne 1 -or $old.Actions.Execute -ne $exe -or
                    $old.Actions.Arguments -ne $arguments -or $old.Actions.WorkingDirectory -ne $root)) {
-        throw 'Unexpected VPN Tester task action'
+        throw 'Unexpected SimpleVPN task action'
     }
     if ($Mode -eq 'Remove') {
         Stop-NetworkTask $old
@@ -113,5 +117,5 @@ $action = New-ScheduledTaskAction -Execute $exe -Argument $arguments -WorkingDir
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 50 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -StartWhenAvailable
-$task = Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'VPN Tester network controller. TUN starts only when requested or automation is enabled.'
+$task = Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'SimpleVPN network controller. TUN starts only when requested or automation is enabled.'
 Start-NetworkTask $task

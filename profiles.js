@@ -443,7 +443,7 @@ function download(url, signal) {
         signal,
         agent: false,
         lookup: publicLookup,
-        headers: { 'User-Agent': 'VPN-Tester/0.1', 'Accept-Encoding': 'identity' },
+        headers: { 'User-Agent': 'SimpleVPN/0.1.2', 'Accept-Encoding': 'identity' },
       },
       (res) => {
         res.on('error', reject);

@@ -66,7 +66,7 @@ test(
   async (t) => {
     // The Clash API requires HTTPS. Trust a one-use localhost certificate
     // for the core process without touching the machine's trust store.
-    const dir = mkdtempSync(join(tmpdir(), 'vpn-tester-'));
+    const dir = mkdtempSync(join(tmpdir(), 'simplevpn-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const keyFile = join(dir, 'key.pem');
     const certFile = join(dir, 'cert.pem');
@@ -115,9 +115,18 @@ test(
     const peers = [slow, backup, fast];
     const servers = peers.map((peer) => peer.profile);
 
-    // Retarget only the probe destination. Keep the real control requests,
-    // authentication, response parsing, selector and proxy data path.
+    // Replace TUN with a loopback-only inbound and retarget the probe destination.
+    // Keep the real selector, proxy data path, error stream and controller.
+    const temp = net.createServer().listen(0, loopback);
+    await once(temp, 'listening');
+    const inbound = temp.address().port;
+    await new Promise((resolve) => temp.close(resolve));
     class LocalEngine extends Engine {
+      configuration(opts) {
+        const config = super.configuration(opts);
+        config.inbounds = [{ type: 'http', listen: loopback, listen_port: inbound }];
+        return config;
+      }
       api(route, ...args) {
         if (route.includes('/delay?')) {
           const [path, query] = route.split('?');
@@ -129,7 +138,13 @@ test(
       }
     }
 
-    const engine = new LocalEngine(process.env.SING_BOX, () => assert.fail('Unexpected exit'));
+    const incident = Promise.withResolvers();
+    const switched = Promise.withResolvers();
+    const engine = new LocalEngine(
+      process.env.SING_BOX,
+      () => assert.fail('Unexpected exit'),
+      (source) => incident.resolve(monitor.incident(source)),
+    );
     t.after(() => engine.stop());
     const oldCert = process.env.SSL_CERT_FILE;
     try {
@@ -153,7 +168,9 @@ test(
     assert.equal(await selection(), 'WAIT');
     const monitor = new Monitor({
       ids: servers.map((server) => server.id),
-      intervalMs: 0,
+      onChange: (state) => {
+        if (state.activeId === 'backup') switched.resolve(state);
+      },
       probe: (id) => engine.probe(id),
       select: (id) => engine.select(id),
     });
@@ -168,9 +185,15 @@ test(
     assert.ok(hits >= 9);
 
     fast.up = false;
-    assert.equal((await monitor.tick()).phase, 'degraded');
+    const socket = net.connect(inbound, loopback);
+    t.after(() => socket.destroy());
+    socket.on('error', () => socket.destroy());
+    socket.write(
+      'CONNECT ' + loopback + ':' + origin + ' HTTP/1.1\r\nHost: ' + loopback + ':' + origin + '\r\n\r\n',
+    );
+    assert.equal((await incident.promise).phase, 'degraded');
     assert.equal(await selection(), 'fast');
-    assert.equal((await monitor.tick()).activeId, 'backup');
+    assert.equal((await switched.promise).activeId, 'backup');
     assert.equal(await selection(), 'backup');
 
     backup.up = slow.up = false;
@@ -194,3 +217,25 @@ test(
     );
   },
 );
+
+test('diagnostics only signal the selected VPN route, without leaking the diagnostic', () => {
+  const signals = [];
+  const engine = new Engine(
+    'unused',
+    () => {},
+    (...args) => signals.push(args),
+  );
+  engine.ready = true;
+  engine.selected = 'active';
+  const failure = (tag) =>
+    'ERROR connection: open connection to private.example:443 using outbound/' + tag + ': dial failed';
+  engine.diagnostic(failure('direct[direct]'));
+  engine.diagnostic(failure('vless[backup]'));
+  engine.diagnostic('INFO outbound/vless[active]: outbound connection to private.example:443');
+  assert.deepEqual(signals, []);
+  engine.diagnostic(failure('vless[active]'));
+  engine.diagnostic(failure('selector[VPN]'));
+  engine.stopping = true;
+  engine.diagnostic(failure('vless[active]'));
+  assert.deepEqual(signals, [['dial'], ['dial']]);
+});

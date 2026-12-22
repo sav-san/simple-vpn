@@ -80,7 +80,7 @@ function tag(route) {
 
 function processRule({ kind, path, action }) {
   // sing-box uses Go regexp. Match the directory separator as part of the
-  // prefix so e.g. DiscordCanary is not considered a child of Discord.
+  // prefix so e.g. SampleAppCanary is not considered a child of SampleApp.
   const folder = kind === 'folder';
   const prefix = folder && !path.endsWith('\\') ? path + '\\' : path;
   const literal = prefix.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&');
@@ -157,7 +157,7 @@ function buildConfig({
       : [
           {
             type: 'tun',
-            interface_name: 'VPN Tester',
+            interface_name: 'SimpleVPN',
             address: ['172.29.254.1/30', 'fdac:76cb:a235::1/126'],
             mtu: 1400,
             auto_route: true,

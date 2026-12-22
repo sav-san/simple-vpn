@@ -18,7 +18,7 @@ while ($null -ne [Console]::ReadLine()) {
             try {
                 if ($nic.OperationalStatus -ne 'Up' -or
                     $nic.NetworkInterfaceType -in @('Loopback','Tunnel') -or
-                    $nic.Name -eq 'VPN Tester' -or $nic.Description -like '*Wintun*' -or
+                    $nic.Name -eq 'SimpleVPN' -or $nic.Description -like '*Wintun*' -or
                     $nic.GetIPProperties().GatewayAddresses.Count -eq 0) { continue }
                 try { $stats = $nic.GetIPStatistics() }
                 catch { $stats = $nic.GetIPv4Statistics() }
@@ -140,7 +140,7 @@ class Traffic {
     this.#source = source;
   }
 
-  start(getEngine) {
+  start(getEngine, onIncident = () => {}) {
     if (this.#timer) return;
     let busy = false;
     const tick = async () => {
@@ -150,6 +150,7 @@ class Traffic {
         const session = getEngine();
         const strategy = vpnStrategy(session);
         const engine = session?.engine;
+        const selected = engine?.selected;
         const [rows, counters] = await Promise.all([
           Promise.resolve()
             .then(() => this.#source.read())
@@ -166,13 +167,37 @@ class Traffic {
         const continuous = now > last.time && now - last.time < PERIOD * 3;
         const pc = adapters.size && continuous ? difference(adapters, last.adapters, false) : missing;
         const current = getEngine();
-        const stable = engine === current?.engine && strategy === vpnStrategy(current);
+        const stable =
+          engine === current?.engine &&
+          selected === current?.engine?.selected &&
+          strategy === vpnStrategy(current);
         let vpn = missing;
         if (stable && strategy === 'off') vpn = zero;
-        else if (stable && continuous && counters && last.engine === engine && last.strategy === strategy)
+        else if (
+          stable &&
+          continuous &&
+          counters &&
+          last.engine === engine &&
+          last.selected === selected &&
+          last.strategy === strategy
+        )
           vpn = difference(counters, last.counters, strategy === 'split');
+        // Reuse the local analytics poll. Silent or unavailable counters are not
+        // evidence of an outage. Only sustained VPN sends with no reply qualify.
+        const sameSession =
+          stable &&
+          strategy !== 'off' &&
+          last.engine === engine &&
+          last.strategy === strategy &&
+          last.selected === selected;
+        const unanswered = sameSession && vpn.up > 0 && vpn.down === 0 ? (last.unanswered || 0) + 1 : 0;
+        const adapterSet = Array.from(adapters.keys()).sort().join(',');
+        const networkChanged = sameSession && (last.adapterSet !== adapterSet || now - last.time > 10000);
         this.#previous = {
           time: now,
+          selected,
+          unanswered,
+          adapterSet,
           adapters: adapters.size ? adapters : null,
           engine,
           strategy,
@@ -180,6 +205,8 @@ class Traffic {
         };
         this.#samples.push({ time: now, ...pc, vpnDown: vpn.down, vpnUp: vpn.up });
         this.#trim(now);
+        if (networkChanged) onIncident(engine, 'network');
+        else if (unanswered === 3) onIncident(engine, 'stall');
       } catch {
         // Analytics must not interrupt the network task if a source malfunctions.
         if (timer !== this.#timer) return;

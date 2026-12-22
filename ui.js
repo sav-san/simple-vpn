@@ -29,6 +29,7 @@ const glyphs = {
   more: 'M5 12h.05M12 12h.05M19 12h.05',
   down: 'M6 9l6 6 6-6',
   next: 'M9 6l6 6-6 6',
+  trash: 'M3 6h18M9 6V3h6v3m-10 0 1.1 13a2 2 0 0 0 2 2h7.8a2 2 0 0 0 2-2L19 6M10 10v7m4-7v7',
   refresh: 'M21 5v5h-5M3 19v-5h5M21 10a9.2 9.2 0 0 0-16.5-3.2M3 14a9.2 9.2 0 0 0 16.5 3.2',
   power: 'M12 2.5v9M6.5 5.6a8.8 8.8 0 1 0 11 0',
   route:
@@ -326,7 +327,7 @@ function renderPing() {
   const runningCheck = check?.started && !check.finished;
   const running = runningTest ? test : runningCheck ? check : null;
   const last = (test?.finished || 0) > (check?.finished || 0) ? test : check;
-  const auto = (job) => job?.kind === 'startup' || job?.kind === 'health';
+  const auto = (job) => ['startup', 'health', 'incident'].includes(job?.kind);
   const elapsed = (ms) =>
     ms > 0 && ms < 100 ? ms + ' мс' : (Math.max(0, ms) / 1000).toFixed(1).replace('.', ',') + ' с';
   let label = 'Тест пинга';
@@ -346,7 +347,9 @@ function renderPing() {
   }
   if (check?.nextAt && !runningCheck) {
     const secs = Math.max(0, Math.ceil((check.nextAt - now) / 1000));
-    details.unshift(secs ? 'Авто через ' + secs + ' с' : 'Автопроверка');
+    const countdown = Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
+    if (check.kind === 'retry') details.unshift(secs ? 'Перезапуск через ' + countdown : 'Перезапуск');
+    else details.unshift(secs ? 'Авто через ' + countdown : 'Автопроверка');
   }
   button.disabled = !!running || !!disconnected;
   button.classList.toggle('measuring', !!running && !disconnected);
@@ -461,21 +464,21 @@ function renderPage() {
             '</span></div>',
         )
         .join('') +
-      '<p>Изменения перезапускают туннель. Для Discord выберите %LOCALAPPDATA%\\Discord целиком.</p>';
+      '<p>При изменении правил туннель перезапустится.</p>';
   } else if (page === 'auto') {
     title = 'Автоматизация';
     html =
       '<div class="row setting"><div>Полная автоматизация</div>' +
       toggle('toggleAuto', state.auto) +
       '</div>' +
-      '<p>При включении и при загрузке Windows VPN Tester подключает доступный сервер с наименьшей задержкой. Вход в систему не требуется.</p>' +
+      '<p>При включении и при загрузке Windows SimpleVPN подключает доступный сервер с наименьшей задержкой. Вход в систему не требуется.</p>' +
       '<h2>Доступные серверы</h2><p>Автоматизация выбирает зарубежные серверы по названию и адресу узла. Россия, Казахстан, «Обход LTE» и узлы с неизвестной локацией исключены. Фактический выходной IP не проверяется.</p>' +
       '<div class="row setting"><span>Доступно для автовыбора</span><strong>' +
       all().filter((v) => v.eligible).length +
       ' из ' +
       all().length +
       '</strong></div>' +
-      '<h2>Смена сервера</h2><p>После двух ошибок подряд клиент попробует следующий доступный сервер. Если сеть пропала, он продолжит искать соединение.</p>' +
+      '<h2>Смена сервера</h2><p>При признаках сбоя SimpleVPN проверяет соединение. Если обрыв подтвердится, клиент заново измерит задержку доступных резервных серверов и выберет самый быстрый. Плановая проверка проходит раз в 5 минут.</p>' +
       '<p>Отключение кнопкой питания приостанавливает подключение до следующего ручного запуска VPN или перезагрузки ПК.</p>';
   } else if (page === 'logs') {
     title = 'Журнал';
@@ -491,9 +494,9 @@ function renderPage() {
         )
         .join('') || '<p>Событий пока нет.</p>';
   } else {
-    title = 'VPN Tester';
+    title = 'SimpleVPN';
     html =
-      '<p>Версия 0.1.1 · Windows x64 · sing-box 1.13.21</p><h2>Подключение</h2><p>Добавьте профиль через «+». Выберите сервер и нажмите кнопку питания. Включите автоматизацию для запуска вместе с ПК.</p><h2>Важные ограничения</h2><p>VPN меняет маршруты для всех пользователей компьютера. Во время перезапуска или аварийного завершения ядра трафик может идти напрямую. Постоянной блокировки сети нет.</p><p>Проверки задержки выполняются через серверы с помощью HTTPS-запросов к www.gstatic.com. DNS использует Cloudflare. В смешанном режиме DNS приложений по умолчанию идёт через VPN.</p><p>Крестик сворачивает окно в трей. Фоновая задача работает независимо от окна.</p>';
+      '<p>Версия 0.1.2 · Windows x64 · sing-box 1.13.21</p><h2>Подключение</h2><p>Добавьте профиль через «+». Выберите сервер и нажмите кнопку питания. Включите автоматизацию для запуска вместе с ПК.</p><h2>Важные ограничения</h2><p>VPN меняет маршруты для всех пользователей компьютера. Во время перезапуска или аварийного завершения ядра трафик может идти напрямую. Постоянной блокировки сети нет.</p><p>Проверки задержки выполняются через серверы с помощью HTTPS-запросов к www.gstatic.com. DNS использует Cloudflare. В смешанном режиме DNS приложений по умолчанию идёт через VPN.</p><p>Крестик сворачивает окно в трей. Фоновая задача работает независимо от окна.</p>';
   }
   const prev = $('#content')?.scrollTop || 0;
   $('#page').innerHTML = '<h1>' + title + '</h1><div id="content">' + html + '</div>';
@@ -525,7 +528,7 @@ function add(value = '') {
 function summary(g) {
   return (
     (g.extracted
-      ? '<p>Из JSON взяты только серверы VLESS. Для DNS и маршрутов используются настройки VPN Tester.</p>'
+      ? '<p>Из JSON взяты только серверы VLESS. Для DNS и маршрутов используются настройки SimpleVPN.</p>'
       : '') + (g.skipped ? '<p class="alert">Пропущено несовместимых записей — ' + g.skipped + '</p>' : '')
   );
 }
@@ -586,8 +589,10 @@ async function action(a, id) {
           g.servers.length +
           '</p>' +
           summary(g) +
-          (g.remote ? btn('refresh', 'Обновить подписку', 'menu', id) : '') +
-          btn('deleteAsk', 'Удалить группу', 'menu alert', id),
+          '<div class="group-actions">' +
+          (g.remote ? btn('refresh', icon('refresh', 18) + 'Обновить подписку', 'primary', id) : '') +
+          btn('deleteAsk', icon('trash', 18) + 'Удалить группу', 'delete', id) +
+          '</div>',
       );
       break;
     }
@@ -708,13 +713,11 @@ async function action(a, id) {
             ? 'Правило охватит все программы внутри папки, в том числе после обновления.'
             : 'Укажите полный путь к файлу .exe.') +
           '</p><div class="row"><input id="path" type="text" placeholder="' +
-          (folder ? '%LOCALAPPDATA%\\Discord' : 'C:\\Apps\\Program.exe') +
+          (folder ? 'C:\\Apps\\Program' : 'C:\\Apps\\Program.exe') +
           '">' +
           btn('browse', 'Обзор', 'secondary', id) +
           '</div>' +
-          (folder
-            ? btn('discord', 'Вставить путь к Discord', 'menu accent')
-            : btn('processes', 'Выбрать из процессов', 'menu accent')) +
+          (folder ? '' : btn('processes', 'Выбрать из процессов', 'menu accent')) +
           '<div class="row"><span>Направление</span>' +
           choose('new', state.defaultRoute === 'vpn' ? 'direct' : 'vpn') +
           '</div>',
@@ -722,9 +725,6 @@ async function action(a, id) {
       );
       break;
     }
-    case 'discord':
-      $('#path').value = '%LOCALAPPDATA%\\Discord';
-      break;
     case 'browse': {
       const path = await call('pickPath', id);
       if (path) $('#path').value = path;

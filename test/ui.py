@@ -51,7 +51,7 @@ with sync_playwright() as p:
               groups:[group], phase:'online', activeId:'s0', selectedId:'s0',
               pings:Object.fromEntries([23,36,39,47,51,55,60,74,89,101].map((n,i)=>['s'+i,n])),
               mode:'mixed', wanted:true, auto:true, started:Date.now()-1092000,
-              check:{kind:'health',started:Date.now()-3800,finished:Date.now()-3500,nextAt:Date.now()+11500}
+              check:{kind:'health',started:Date.now()-3800,finished:Date.now()-3500,nextAt:Date.now()+296500}
             });
           }
         };
@@ -68,7 +68,7 @@ with sync_playwright() as p:
               return {samples,events:[{time:end-203000,name:'Germany'},{time:end-81000,name:'Latvia'}]};
             }
             if (cmd==='processes')return [
-              {name:'Discord.exe',path:'C:\\Apps\\Discord\\app-1.6.1\\Discord.exe',pid:1234},
+              {name:'Chat.exe',path:'C:\\Apps\\Chat\\app-1.6.1\\Chat.exe',pid:1234},
               {name:'Firefox.exe',path:'C:\\Program Files\\Mozilla Firefox\\Firefox.exe',pid:7788},
               {name:'Zoom.exe',path:'C:\\Работа\\Zoom.exe',pid:9}
             ];
@@ -128,17 +128,34 @@ with sync_playwright() as p:
     page.clock.fast_forward(1200)
     expect(page.locator('.server')).to_have_count(10)
     check_timer(True)
-    page.screenshot(animations='disabled', path=out / 'VPN-Tester.png')
+    page.screenshot(animations='disabled', path=out / 'SimpleVPN.png')
     expect(page.locator('[data-a=test]')).to_have_count(1)
     ping=page.locator('#ping')
-    expect(ping).to_contain_text('Авто через')
+    expect(ping).to_contain_text(re.compile(r'Авто через 4:\d{2}'))
     assert ping.bounding_box()['y']>page.locator('#power').bounding_box()['y']+page.locator('#power').bounding_box()['height']
+    expect(page).to_have_title('SimpleVPN')
+    page.evaluate('window.fixture.data.groups[0].skipped = 1')
+    page.clock.fast_forward(1200)
+    page.click('[data-a=group]')
+    for cmd in ('refresh', 'deleteAsk'):
+        action = page.locator(f'dialog [data-a={cmd}]')
+        expect(action.locator('svg')).to_be_visible()
+        assert action.bounding_box()['height'] >= 40
+        assert action.evaluate('el => getComputedStyle(el).backgroundColor !== getComputedStyle(el.closest("dialog")).backgroundColor')
+    page.mouse.move(0,0)
+    page.screenshot(animations='disabled',path=out / 'SimpleVPN-Group.png')
+    page.click('dialog [data-a=deleteAsk]')
+    expect(page.locator('dialog [data-a=delete]')).to_be_visible()
+    page.click('dialog .actions [data-a=close]')
+    page.click('[data-a=group]')
+    page.click('dialog [data-a=refresh]')
+    expect(page.locator('dialog')).to_be_hidden()
     page.click('[data-a=analytics]')
     expect(page.locator('.plot')).to_have_count(2)
     expect(page.locator('.event')).to_have_count(2)
     expect(page.locator('.event').first).to_contain_text('Latvia')
     page.mouse.move(0,0)
-    page.screenshot(animations='disabled',path=out / 'VPN-Tester-Analytics.png')
+    page.screenshot(animations='disabled',path=out / 'SimpleVPN-Analytics.png')
     page.click('[data-source=vpn]')
     expect(page.locator('[data-source=vpn]')).to_have_attribute('aria-pressed','true')
     page.click('[data-range="1"]')
@@ -156,18 +173,21 @@ with sync_playwright() as p:
     page.clock.fast_forward(1200)
     expect(ping).to_contain_text('Автопроверка')
     expect(ping).to_be_disabled()
+    page.evaluate("window.fixture.data.check={kind:'incident',started:Date.now()-400,done:2,total:9}")
+    page.clock.fast_forward(1200)
+    expect(ping).to_contain_text('Автопроверка · 2 / 9')
     expect(page.locator('#status')).to_have_text('Подключён')
     expect(page.locator('#power')).to_be_enabled()
     expect(page.locator('#note')).to_be_empty()
     check_timer(True)
     page.evaluate("""() => {
       const end=Date.now();
-      window.fixture.data.check={kind:'health',started:end-2500,finished:end,nextAt:end+15000};
+      window.fixture.data.check={kind:'health',started:end-2500,finished:end,nextAt:end+300000};
     }""")
     page.clock.fast_forward(1200)
     expect(ping).to_contain_text('Автопроверка завершена')
     expect(ping).to_contain_text('2,5 с')
-    expect(ping).to_contain_text('Авто через')
+    expect(ping).to_contain_text(re.compile(r'Авто через 4:\d{2}'))
     expect(ping).to_be_enabled()
     before = timer.text_content()
     check_state(True, phase='testing')
@@ -175,6 +195,9 @@ with sync_playwright() as p:
     check_state(True, phase='degraded')
     check_state(True, phase='switching')
     check_state(False, phase='offline')  # stale activeId and started
+    page.evaluate("window.fixture.data.check={kind:'retry',nextAt:Date.now()+30000}")
+    page.clock.fast_forward(1200)
+    expect(ping).to_contain_text('Перезапуск через 0:')
     check_state(False, phase='online', mode='direct')
     check_state(False, mode='mixed', activeId=None)
     check_state(False, activeId='s0', started=0)
@@ -189,22 +212,22 @@ with sync_playwright() as p:
     page.click('[data-a=settings]')
     page.click('[data-a=processes]')
     expect(page.locator('.process')).to_have_count(3)
-    page.screenshot(animations='disabled',path=out / 'VPN-Tester-Processes.png')
+    page.screenshot(animations='disabled',path=out / 'SimpleVPN-Processes.png')
     page.fill('#processQuery','1234')
     expect(page.locator('.process')).to_have_count(1)
     page.click('.process')
-    assert page.input_value('#path')==r'C:\Apps\Discord\app-1.6.1\Discord.exe'
+    assert page.input_value('#path')==r'C:\Apps\Chat\app-1.6.1\Chat.exe'
     page.select_option('dialog select','direct')
     page.click('[data-a=saveRule]')
-    expect(page.locator('.rule')).to_contain_text('Discord.exe')
+    expect(page.locator('.rule')).to_contain_text('Chat.exe')
     page.click('[data-a=remove]')
     page.click('[data-a=rule][data-id=folder]')
-    page.click('[data-a=discord]')
-    assert page.input_value('#path') == r'%LOCALAPPDATA%\Discord'
-    page.fill('#path', r'C:\Users\Alex\AppData\Local\Discord')
+    expect(page.locator('#path')).to_be_empty()
+    expect(page.locator('[data-a=browse]')).to_be_visible()
+    page.fill('#path', r'C:\Users\Alex\AppData\Local\Chat')
     page.click('[data-a=saveRule]')
     expect(page.locator('.rule')).to_be_visible()
-    page.screenshot(animations='disabled', path=out / 'VPN-Tester-Rules.png')
+    page.screenshot(animations='disabled', path=out / 'SimpleVPN-Rules.png')
     page.select_option('select[data-change=rule]', 'vpn')
     page.click('[data-a=remove]')
 
@@ -228,7 +251,7 @@ with sync_playwright() as p:
     check_timer(False)
     expect(page.locator('.server')).to_have_count(10)
     page.mouse.move(0, 0)
-    page.screenshot(animations='disabled', path=out / 'VPN-Tester-Off.png')
+    page.screenshot(animations='disabled', path=out / 'SimpleVPN-Off.png')
     ping.click()
     expect(ping).to_contain_text('Проверка пинга')
     expect(page.locator('#status')).to_have_text('Отключён')

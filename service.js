@@ -41,6 +41,7 @@ class Service {
     this.busy = false;
     this.wanted = false;
     this.started = 0;
+    this.restartDelay = 2000;
   }
   get servers() {
     return this.cfg.groups.flatMap((g) => g.servers);
@@ -93,6 +94,7 @@ class Service {
   }
   async halt() {
     clearTimeout(this.retry);
+    this.restartDelay = 2000;
     const current = this.session;
     this.session = null;
     this.check = null;
@@ -107,6 +109,7 @@ class Service {
   }
   changed(s, status) {
     if (this.session !== s) return;
+    if (status.phase === 'online') this.restartDelay = 2000;
     if (status.activeId !== this.status.activeId) {
       this.started = status.activeId ? Date.now() : 0;
       if (s.tunnels) this.traffic.mark(this.servers.find((v) => v.id === status.activeId)?.name ?? null);
@@ -128,15 +131,21 @@ class Service {
     this.started = 0;
     if (s.tunnels && this.status.activeId) this.traffic.mark(null);
     this.wanted = this.cfg.auto;
-    this.check = this.wanted ? { nextAt: Date.now() + 15000 } : null;
+    const delay = this.restartDelay;
+    this.check = this.wanted ? { kind: 'retry', nextAt: Date.now() + delay } : null;
     if (this.wanted) {
-      message += ' Повтор через 15 с.';
+      message += ' Повтор запуска запланирован.';
+      this.restartDelay = Math.min(delay * 2, 60000);
       this.retry = setTimeout(() => {
         if (this.wanted && !this.session) this.run();
-      }, 15000);
+      }, delay);
     }
     this.status = { phase: 'offline', reason: message, pings: this.status.pings, activeId: null };
     this.log(message);
+  }
+  incident(engine, source) {
+    const s = this.session;
+    if (s?.tunnels && s.engine === engine) return s.monitor?.incident(source);
   }
   run() {
     const servers = this.servers;
@@ -156,6 +165,7 @@ class Service {
       return;
     }
     const s = (this.session = { tunnels: this.cfg.mode !== 'direct' });
+    this.check = null;
     this.wanted = true;
     this.changed(s, {
       phase: 'starting',
@@ -163,7 +173,11 @@ class Service {
       pings: this.status.pings,
       reason: 'Запускаем VPN',
     });
-    s.engine = new this.Runner(this.binary, () => this.fail(s, 'Ядро неожиданно остановилось.'));
+    s.engine = new this.Runner(
+      this.binary,
+      () => this.fail(s, 'Ядро неожиданно остановилось.'),
+      (source) => this.incident(s.engine, source),
+    );
     const selectionIds = routes.map((v) => v.id);
     const selectedId = selectionIds.includes(this.cfg.selectedId) ? this.cfg.selectedId : selectionIds[0];
     const start = async () => {
@@ -379,12 +393,15 @@ if (require.main === module) {
     service.tester?.engine?.child?.kill();
   });
   serve(join(base, 'control'), (cmd, data) => service.command(cmd, data)).then(() => {
-    service.traffic.start(() => {
-      const engine = service.session?.engine;
-      if (!engine?.ready) return null;
-      const { mode, defaultRoute, rules } = service.cfg;
-      return { engine, mode, defaultRoute, rules };
-    });
+    service.traffic.start(
+      () => {
+        const engine = service.session?.engine;
+        if (!engine?.ready) return null;
+        const { mode, defaultRoute, rules } = service.cfg;
+        return { engine, mode, defaultRoute, rules };
+      },
+      (engine, source) => service.incident(engine, source),
+    );
     service.boot();
     const attempts = new Map();
     setInterval(async () => {

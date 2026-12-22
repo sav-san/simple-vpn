@@ -25,4 +25,4 @@ npm ci --prefix "$out/buildtools" --ignore-scripts --no-fund --no-audit
 SING_BOX="$out/sing-box" node --test test/*.test.js
 node packaging/stage.mjs "$out"
 makensis -V3 "-DBUILD=$out" packaging/setup.nsi
-sha256sum "$out"/VPN-Tester-*-Setup.exe
+sha256sum "$out"/SimpleVPN-*-Setup.exe

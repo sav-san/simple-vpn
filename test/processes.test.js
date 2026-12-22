@@ -13,9 +13,9 @@ function stub(t, output, error = null) {
 
 test('multiple instances of each executable are shown once; paths distinguish installations', async (t) => {
   const rows = [
-    { path: 'D:/Discord/Discord.exe', pid: 72 },
-    { path: 'C:/Apps/Discord/discord.exe', pid: 15 },
-    { path: 'C:/apps/Discord/Discord.EXE', pid: 180 },
+    { path: 'D:/SampleApp/SampleApp.exe', pid: 72 },
+    { path: 'C:/Apps/SampleApp/sampleapp.exe', pid: 15 },
+    { path: 'C:/apps/SampleApp/SampleApp.EXE', pid: 180 },
     { path: 'C:/Apps/Steam.exe', pid: 87, commandLine: 'private' },
     { path: 'C:/Apps/App 10.exe', pid: 31 },
     { path: 'C:/Apps/App 2.exe', pid: 42 },
@@ -24,8 +24,8 @@ test('multiple instances of each executable are shown once; paths distinguish in
   assert.deepEqual(await listProcesses(), [
     { name: 'App 2.exe', path: 'C:\\Apps\\App 2.exe', pid: 42 },
     { name: 'App 10.exe', path: 'C:\\Apps\\App 10.exe', pid: 31 },
-    { name: 'discord.exe', path: 'C:\\Apps\\Discord\\discord.exe', pid: 15 },
-    { name: 'Discord.exe', path: 'D:\\Discord\\Discord.exe', pid: 72 },
+    { name: 'sampleapp.exe', path: 'C:\\Apps\\SampleApp\\sampleapp.exe', pid: 15 },
+    { name: 'SampleApp.exe', path: 'D:\\SampleApp\\SampleApp.exe', pid: 72 },
     { name: 'Steam.exe', path: 'C:\\Apps\\Steam.exe', pid: 87 },
   ]);
   const [binary, args, opts] = call.mock.calls[0].arguments;

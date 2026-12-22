@@ -17,12 +17,12 @@ const excludedNames = ['Россия', 'Казахстан', '[Обход LTE] E
 const excluded = excludedNames
   .map((name, i) => 'trojan://credential@node' + i + '.example:443#' + encodeURIComponent(name))
   .join('\n');
-const folder = { kind: 'folder', path: 'C:/Apps/Discord', action: 'vpn' };
-const exe = { kind: 'file', path: 'C:/Apps/Discord/Update.exe', action: 'direct' };
+const folder = { kind: 'folder', path: 'C:/Apps/SampleApp', action: 'vpn' };
+const exe = { kind: 'file', path: 'C:/Apps/SampleApp/Update.exe', action: 'direct' };
 const options = { auto: true, mode: 'mixed', defaultRoute: 'direct', rules: [folder, exe] };
 
 function fixture(t) {
-  const dir = fs.mkdtempSync(join(tmpdir(), 'vpn-tester-service-'));
+  const dir = fs.mkdtempSync(join(tmpdir(), 'simplevpn-service-'));
   const file = join(dir, 'settings.json');
   const runners = [];
   const delays = { Germany: 65, Latvia: 11 };
@@ -85,8 +85,8 @@ test('boot uses persisted automation and selects the fastest server over the sav
   assert.deepEqual(runners[1].selected, [fast.id]);
   assert.equal(runners[1].opts.defaultRoute, 'direct');
   assert.deepEqual(runners[1].opts.rules, [
-    { ...exe, path: 'C:\\Apps\\Discord\\Update.exe' },
-    { ...folder, path: 'C:\\Apps\\Discord' },
+    { ...exe, path: 'C:\\Apps\\SampleApp\\Update.exe' },
+    { ...folder, path: 'C:\\Apps\\SampleApp' },
   ]);
   delays.Latvia = -1;
   await restarted.session.monitor.tick();
@@ -344,4 +344,25 @@ test('local channel returns only public profile fields and handles invalid reque
   assert.equal(res.status, 403);
   assert.equal((await request(dir, 'state')).groups.length, 1);
   assert.deepEqual((await request(dir, 'delete', state.groups[0].id)).groups, []);
+});
+
+test('a retired engine or direct route cannot trigger a hybrid check on the new tunnel', async (t) => {
+  const { load, runners } = fixture(t);
+  const service = load();
+  await service.command('import', profiles);
+  await service.command('options', options);
+  await nextTurn();
+  await service.command('options', { ...options, mode: 'direct' });
+  await nextTurn();
+  const direct = service.check;
+  await service.incident(runners[1], 'network');
+  assert.equal(service.check, direct);
+  await service.command('options', options);
+  await nextTurn();
+  const current = service.check;
+  await service.incident(runners[0], 'dial');
+  assert.equal(service.check, current);
+  await service.incident(runners[2], 'dial');
+  assert.equal(service.check.kind, 'incident');
+  assert.equal(service.check.nextAt - service.check.finished, 300000);
 });

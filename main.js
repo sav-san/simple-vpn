@@ -9,7 +9,7 @@ let win,
   tray,
   loaded = false;
 function importArg(args) {
-  const arg = args.find((a) => /^vpntester:\/\/import\?/i.test(a));
+  const arg = args.find((a) => /^(?:simplevpn|vpntester):\/\/import\?/i.test(a));
   if (!arg) return '';
   try {
     return new URL(arg).searchParams.get('url') || '';
@@ -27,7 +27,7 @@ function show(args = []) {
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.setAppUserModelId('VPNTester.Desktop');
+  app.setAppUserModelId('SimpleVPN.Desktop');
   app.on('second-instance', (_, args) => show(args));
   app.whenReady().then(() => {
     const icon = join(__dirname, 'app.ico');
@@ -38,7 +38,7 @@ else {
       minHeight: 570,
       frame: false,
       show: false,
-      title: 'VPN Tester',
+      title: 'SimpleVPN',
       icon,
       backgroundColor: '#101010',
       webPreferences: {
@@ -97,13 +97,13 @@ else {
       app.quitting = true;
     });
     tray = new Tray(icon);
-    tray.setToolTip('VPN Tester');
+    tray.setToolTip('SimpleVPN');
     tray.setContextMenu(
       Menu.buildFromTemplate([
-        { label: 'Открыть VPN Tester', click: () => show() },
+        { label: 'Открыть SimpleVPN', click: () => show() },
         {
           label: 'Отключить VPN',
-          click: () => request(control, 'stop').catch((e) => dialog.showErrorBox('VPN Tester', e.message)),
+          click: () => request(control, 'stop').catch((e) => dialog.showErrorBox('SimpleVPN', e.message)),
         },
         { type: 'separator' },
         { label: 'Закрыть окно и значок • VPN продолжит работу', click: () => app.quit() },

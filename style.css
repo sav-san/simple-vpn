@@ -936,6 +936,31 @@ dialog .actions {
 dialog .row {
   margin-top: 10px;
 }
+.group-actions {
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+}
+.group-actions button {
+  height: 42px;
+  border-radius: 8px;
+  font-weight: 600;
+  gap: 9px;
+}
+.group-actions .delete {
+  background: color-mix(in srgb, var(--danger) 11%, var(--base));
+  border: 1px solid color-mix(in srgb, var(--danger) 64%, var(--base));
+}
+.group-actions .delete:hover {
+  background: color-mix(in srgb, var(--danger) 19%, var(--base));
+  border-color: var(--danger);
+}
+.group-actions button:focus-visible {
+  outline-offset: 3px;
+}
+dialog:has(.group-actions) #error:empty {
+  display: none;
+}
 .menu {
   width: 100%;
   height: 38px;

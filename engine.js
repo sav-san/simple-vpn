@@ -4,6 +4,8 @@ const net = require('node:net');
 const { randomBytes } = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { buildConfig } = require('./config');
+const { createInterface } = require('node:readline');
+const { stripVTControlCharacters } = require('node:util');
 
 async function availablePort() {
   const listener = net.createServer();
@@ -31,16 +33,34 @@ class Engine {
     });
     if (!valid) throw Error('Ядро не приняло конфигурацию. Предыдущие настройки сохранены.');
   }
-  constructor(binary, onExit) {
+  constructor(binary, onExit, onIncident = () => {}) {
     this.binary = binary;
     this.onExit = onExit;
+    this.onIncident = onIncident;
     this.stopping = false;
+  }
+
+  // sing-box can report either the selector or its resolved outbound. Ignore
+  // direct traffic and unrelated server tags. Never forward the original line.
+  diagnostic(line) {
+    if (this.exited || this.stopping) return;
+    if (!this.ready && /access is denied|permission denied/i.test(line))
+      this.error = 'Нет прав для запуска сетевого адаптера.';
+    if (!this.ready || !this.selected) return;
+    const text = stripVTControlCharacters(line);
+    const tag = text.match(/using outbound\/[\w-]+\[([^\]]+)\]/)?.[1];
+    if (tag !== 'VPN' && tag !== this.selected) return;
+    if (!/open (?:packet )?connection to |listen packet connection using /.test(text)) return;
+    this.onIncident('dial');
+  }
+  configuration(opts) {
+    return buildConfig({ ...opts, port: this.port, secret: this.secret, blockUntilSelected: true });
   }
   async start(opts) {
     this.secret = randomBytes(32).toString('hex');
     this.port = await availablePort();
     if (this.stopping) return;
-    const config = buildConfig({ ...opts, port: this.port, secret: this.secret, blockUntilSelected: true });
+    const config = this.configuration(opts);
     const child = (this.child = spawn(this.binary, ['run', '-c', 'stdin'], {
       windowsHide: true,
       stdio: ['pipe', 'ignore', 'pipe'],
@@ -56,10 +76,9 @@ class Engine {
       });
     });
     // Never log raw diagnostics: they may include endpoint addresses or credentials.
-    child.stderr.on('data', (data) => {
-      if (/access is denied|permission denied/i.test(data.toString()))
-        this.error = 'Нет прав для запуска сетевого адаптера.';
-    });
+    createInterface({ input: child.stderr })
+      .on('line', (line) => this.diagnostic(line))
+      .on('error', () => {});
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify(config));
     const deadline = Date.now() + 18000;
@@ -105,6 +124,7 @@ class Engine {
   }
   async select(id) {
     await this.api('VPN', 3000, id);
+    this.selected = id;
   }
   async stop() {
     this.stopping = true;

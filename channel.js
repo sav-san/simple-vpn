@@ -80,7 +80,7 @@ async function request(dir, command, data) {
     });
     result = open(key, packet.subarray(0, 12).toString('hex'), Buffer.from(await response.arrayBuffer()));
   } catch {
-    throw new Error('Нет связи с фоновой задачей VPN Tester. Проверьте установку и права пользователя.');
+    throw new Error('Нет связи с фоновой задачей SimpleVPN. Проверьте установку и права пользователя.');
   }
   if (result.error) throw new Error(result.error);
   return result.value;

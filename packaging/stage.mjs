@@ -67,7 +67,7 @@ for (const lang of ['ru', 'en']) {
 fs.cpSync(join(modules, 'flag-icons/flags/1x1'), join(app, 'flags'), { recursive: true });
 fs.writeFileSync(join(app, 'countries.js'), 'const countries=' + JSON.stringify(countries) + ';');
 const src = join(dist, 'electron.exe'),
-  dest = join(dist, 'VPN Tester.exe');
+  dest = join(dist, 'SimpleVPN.exe');
 const exe = R.NtExecutable.from(fs.readFileSync(src), { ignoreCert: true });
 const res = R.NtExecutableResource.from(exe);
 const icon = R.Data.IconFile.from(fs.readFileSync(join(root, 'app.ico')));
@@ -79,16 +79,16 @@ for (const group of R.Resource.IconGroupEntry.fromEntries(res.entries))
     icon.icons.map((item) => item.data),
   );
 for (const vi of R.Resource.VersionInfo.fromEntries(res.entries)) {
-  vi.setFileVersion(0, 1, 1, 0, 1033);
-  vi.setProductVersion(0, 1, 1, 0, 1033);
+  vi.setFileVersion(0, 1, 2, 0, 1033);
+  vi.setProductVersion(0, 1, 2, 0, 1033);
   vi.setStringValues(
     { lang: 1033, codepage: 1200 },
     {
-      FileDescription: 'VPN Tester',
-      ProductName: 'VPN Tester',
-      CompanyName: 'VPN Tester',
-      InternalName: 'VPN Tester',
-      OriginalFilename: 'VPN Tester.exe',
+      FileDescription: 'SimpleVPN',
+      ProductName: 'SimpleVPN',
+      CompanyName: 'SimpleVPN',
+      InternalName: 'SimpleVPN',
+      OriginalFilename: 'SimpleVPN.exe',
     },
   );
   vi.outputToResourceEntries(res.entries);

@@ -19,7 +19,11 @@ async function fixture(t) {
     engine: { connections: async () => state.totals },
   };
   const traffic = new Traffic({ read: () => state.rows, stop: () => {} });
-  traffic.start(() => (state.engine ? state : null));
+  const signals = [];
+  traffic.start(
+    () => (state.engine ? state : null),
+    (engine, source) => signals.push({ engine, source }),
+  );
   t.after(() => traffic.stop());
   await nextTurn();
   const next = async () => {
@@ -27,7 +31,7 @@ async function fixture(t) {
     await nextTurn();
     return traffic.snapshot().samples.at(-1);
   };
-  return { state, traffic, next };
+  return { state, traffic, next, signals };
 }
 
 test('general traffic counts adapter bytes across interfaces and ignores reset spikes', async (t) => {
@@ -145,4 +149,39 @@ test('stale connections cannot cross a session change or stop', async (t) => {
   traffic.stop();
   await nextTurn();
   assert.equal(traffic.snapshot().samples.length, 2);
+});
+
+test('analytics distinguishes idle time, one-way VPN activity, network changes and stale samples', async (t) => {
+  const { state, next, signals } = await fixture(t);
+  const send = () => {
+    state.totals.uploadTotal += 250;
+    return next();
+  };
+  for (let i = 0; i < 5; i++) await next();
+  await send();
+  await send();
+  state.totals.downloadTotal++;
+  await send();
+  await send();
+  await send();
+  assert.deepEqual(signals, []);
+  await send();
+  await send();
+  assert.deepEqual(signals, [{ engine: state.engine, source: 'stall' }]);
+  state.rows = [];
+  await next();
+  state.rows = [{ id: 'new NIC', down: 1, up: 2 }];
+  await next();
+  await next();
+  assert.deepEqual(
+    signals.map((s) => s.source),
+    ['stall', 'network', 'network'],
+  );
+  state.mode = 'direct';
+  state.rows = [];
+  await next();
+  await send();
+  await send();
+  await send();
+  assert.equal(signals.length, 3);
 });

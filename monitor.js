@@ -1,5 +1,8 @@
 'use strict';
 
+const CONTROL_MS = 5 * 60_000;
+const CONFIRM_MS = 1000;
+
 // Each probe must exercise the specified outbound, regardless of the current
 // selection. The transport supplies its own network timeouts.
 class Monitor {
@@ -8,6 +11,10 @@ class Monitor {
   #running = false;
   #timer;
   #failures = 0;
+  #offlineDelay = 5000;
+  #checking = false;
+  #quietUntil = 0;
+  #networkQuietUntil = 0;
   #state = { activeId: null, phase: 'stopped', pings: {}, reason: '' };
 
   constructor({
@@ -16,7 +23,7 @@ class Monitor {
     select,
     onChange = () => {},
     onCheck = () => {},
-    intervalMs = 15000,
+    intervalMs = CONTROL_MS,
     concurrency = 8,
     auto = true,
   }) {
@@ -57,6 +64,7 @@ class Monitor {
     const job = this.#queue.then(async () => {
       if (signal.aborted) return;
       clearTimeout(this.#timer);
+      this.#checking = true;
       const started = Date.now();
       this.check = { kind, started, done: 0, total: 0 };
       this.onCheck({ ...this.check });
@@ -70,18 +78,47 @@ class Monitor {
       } finally {
         signal.removeEventListener('abort', cancel);
         if (!signal.aborted) {
+          this.#checking = false;
           const finished = Date.now();
-          const nextAt = this.#running && this.intervalMs > 0 ? finished + this.intervalMs : 0;
+          const delay = this.#nextDelay();
+          const nextAt = delay ? finished + delay : 0;
           this.onCheck({ ...this.check, finished, nextAt });
-        }
-        if (!signal.aborted && this.#running && this.intervalMs > 0) {
-          this.#timer = setTimeout(() => this.tick(), this.intervalMs);
-          this.#timer.unref?.();
+          if (delay && !signal.aborted) {
+            this.#timer = setTimeout(() => this.tick(), delay);
+            this.#timer.unref?.();
+          }
         }
       }
     });
     this.#queue = job.catch(() => {});
     return job;
+  }
+
+  #nextDelay() {
+    if (!this.#running || !this.intervalMs) return 0;
+    if (this.#state.phase === 'degraded') return Math.min(CONFIRM_MS, this.intervalMs);
+    if (this.#state.phase === 'offline') {
+      const delay = Math.min(this.intervalMs, this.#offlineDelay);
+      this.#offlineDelay = Math.min(CONTROL_MS, 2 * delay);
+      return delay;
+    }
+    this.#offlineDelay = 5000;
+    return this.intervalMs;
+  }
+
+  // A local signal is a reason to check, never sufficient to change the route.
+  // Rate-limit noisy applications independently of adapter changes.
+  incident(source) {
+    if (!this.#running || this.#checking || this.#state.phase === 'degraded') return;
+    const now = Date.now();
+    if (source === 'network') {
+      if (now < this.#networkQuietUntil) return;
+      this.#networkQuietUntil = now + 3000;
+    } else {
+      if (this.#state.phase !== 'online' || now < this.#quietUntil) return;
+    }
+    this.#quietUntil = now + 30000;
+    return this.tick('incident');
   }
 
   stop() {
@@ -91,6 +128,9 @@ class Monitor {
     this.#queue = Promise.resolve();
     clearTimeout(this.#timer);
     this.#failures = 0;
+    this.#checking = false;
+    this.#quietUntil = this.#networkQuietUntil = 0;
+    this.#offlineDelay = 5000;
     this.#update('stopped', 'Отключено', null);
   }
 
@@ -130,8 +170,7 @@ class Monitor {
     this.#state.pings = { ...this.#state.pings, ...Object.fromEntries(results) };
   }
 
-  // A separate on-demand check can refresh the backup ranking without
-  // queuing behind or resetting the health-check timer.
+  // Display manual samples without changing scheduling or selecting a route.
   useMeasurements(pings) {
     for (const id of this.ids) if (Number.isFinite(pings[id])) this.#state.pings[id] = pings[id];
   }
@@ -157,6 +196,7 @@ class Monitor {
     }
     signal.throwIfAborted();
     this.#failures = 0;
+    this.#quietUntil = 0;
     this.#running = true;
     this.#update('online', reason, id);
     return true;
@@ -186,23 +226,15 @@ class Monitor {
       const { pings } = this.#state;
       return ids.filter((id) => pings[id] >= 0).sort((a, b) => pings[a] - pings[b]);
     };
-    let candidates = this.ids.filter((id) => id !== failedId);
+    const candidates = this.ids.filter((id) => id !== failedId);
     if (switching) {
-      this.#update('switching', 'Проверяем резервный сервер');
-      const next = rank(candidates)[0];
-      if (next) {
-        const delay = await this.#ping(next, signal);
-        signal.throwIfAborted();
-        this.#state.pings[next] = delay;
-        if (delay >= 0 && (await this.#activate(next, signal, reason))) return;
-        candidates = candidates.filter((id) => id !== next);
-      }
-      // When the best backup also fails, refresh the rest in parallel,
-      // including any previously unreachable servers.
+      this.#update('switching', 'Выбираем резервный сервер');
+      // One fresh measurement for every allowed alternative, including those
+      // previously unavailable. Never switch based on yesterday's ranking.
       await this.#measure(signal, candidates, 1);
     } else {
       this.#update('testing', 'Выбираем самый быстрый сервер');
-      await this.#measure(signal);
+      await this.#measure(signal, candidates, this.check.kind === 'startup' ? 3 : 1);
     }
     signal.throwIfAborted();
     for (const id of rank(candidates)) {
@@ -222,8 +254,8 @@ class Monitor {
     });
   }
 
-  tick() {
-    return this.#run('health', async (signal) => {
+  tick(kind = 'health') {
+    return this.#run(kind, async (signal) => {
       if (!this.#running) return this.snapshot();
       const { activeId } = this.#state;
       if (!activeId) {

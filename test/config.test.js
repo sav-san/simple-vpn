@@ -15,8 +15,8 @@ const servers = ['s1', 's2'].map((id) => ({
   },
 }));
 const base = { servers, selectedId: 's2', port: 38347, secret: 'example-secret' };
-const folder = { kind: 'folder', path: 'C:/Apps/Discord', action: 'direct' };
-const file = { kind: 'file', path: 'C:/Apps/Discord/Update.exe', action: 'vpn' };
+const folder = { kind: 'folder', path: 'C:/Apps/SampleApp', action: 'direct' };
+const file = { kind: 'file', path: 'C:/Apps/SampleApp/Update.exe', action: 'vpn' };
 
 // Equivalent JS matching for the literal, anchored subset of RE2 in config.js.
 function routeFor(config, path) {
@@ -29,20 +29,20 @@ function routeFor(config, path) {
   return config.route.final;
 }
 
-test('Discord updates match the folder, adjacent applications remain separate', () => {
+test('SampleApp updates match the folder, adjacent applications remain separate', () => {
   const config = buildConfig({ ...base, rules: [folder] });
-  assert.equal(routeFor(config, 'C:\\Apps\\Discord\\app-1.0.5\\Discord.exe'), 'direct');
-  assert.equal(routeFor(config, 'c:\\APPS\\discord\\app-2.0.0\\win64\\Discord.exe'), 'direct');
-  assert.equal(routeFor(config, 'C:\\Apps\\DiscordCanary\\Discord.exe'), 'VPN');
-  assert.equal(routeFor(config, 'D:\\Apps\\Discord\\Discord.exe'), 'VPN');
+  assert.equal(routeFor(config, 'C:\\Apps\\SampleApp\\app-1.0.5\\SampleApp.exe'), 'direct');
+  assert.equal(routeFor(config, 'c:\\APPS\\sampleapp\\app-2.0.0\\win64\\SampleApp.exe'), 'direct');
+  assert.equal(routeFor(config, 'C:\\Apps\\SampleAppCanary\\SampleApp.exe'), 'VPN');
+  assert.equal(routeFor(config, 'D:\\Apps\\SampleApp\\SampleApp.exe'), 'VPN');
 });
 
 test('VPN inclusion, exclusions, and nested overrides work in both directions', () => {
   const parent = { ...folder, path: 'C:/Apps', action: 'vpn' };
   const config = buildConfig({ ...base, defaultRoute: 'direct', rules: [parent, folder, file] });
-  assert.equal(routeFor(config, 'C:\\Apps\\Discord\\update.EXE'), 'VPN');
-  assert.equal(routeFor(config, 'C:\\Apps\\Discord\\update.exe.old'), 'direct');
-  assert.equal(routeFor(config, 'C:\\Apps\\Discord\\other\\Update.exe'), 'direct');
+  assert.equal(routeFor(config, 'C:\\Apps\\SampleApp\\update.EXE'), 'VPN');
+  assert.equal(routeFor(config, 'C:\\Apps\\SampleApp\\update.exe.old'), 'direct');
+  assert.equal(routeFor(config, 'C:\\Apps\\SampleApp\\other\\Update.exe'), 'direct');
   assert.equal(routeFor(config, 'C:\\Apps\\NewApp\\new.exe'), 'VPN');
   assert.equal(routeFor(config, 'C:\\Other\\app.exe'), 'direct');
 });
@@ -65,8 +65,8 @@ test('Windows environment folder is resolved once before storing', () => {
   const old = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = 'C:\\Users\\Пётр\\AppData\\Local';
   try {
-    const rule = normalizeRule({ ...folder, path: '"%LocalAppData%\\Discord\\"' });
-    assert.equal(rule.path, process.env.LOCALAPPDATA + '\\Discord');
+    const rule = normalizeRule({ ...folder, path: '"%LocalAppData%\\SampleApp\\"' });
+    assert.equal(rule.path, process.env.LOCALAPPDATA + '\\SampleApp');
     assert.deepEqual(normalizeRule(rule), rule);
   } finally {
     if (old === undefined) delete process.env.LOCALAPPDATA;
@@ -78,9 +78,9 @@ test('invalid, relative, wildcard and conflicting paths are rejected', () => {
   for (const path of ['C:Apps', 'foo', '/partial', 'C:/a/../b', 'C:/b*', 'C:/x:y', '%PATH%/app']) {
     assert.throws(() => normalizeRule({ ...folder, path }));
   }
-  assert.throws(() => normalizeRule({ ...file, path: 'C:/Apps/Discord.exe.bat' }));
+  assert.throws(() => normalizeRule({ ...file, path: 'C:/Apps/SampleApp.exe.bat' }));
   assert.throws(() => normalizeRule({ ...file, action: 'proxy' }));
-  assert.throws(() => sortedRules([folder, { ...folder, path: 'c:\\apps\\DISCORD\\', action: 'vpn' }]));
+  assert.throws(() => sortedRules([folder, { ...folder, path: 'c:\\apps\\SAMPLEAPP\\', action: 'vpn' }]));
 });
 
 test('TUN and selector provide strict routes and authenticated local control', () => {
