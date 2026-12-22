@@ -1,0 +1,8 @@
+{
+ "name":"vpn-tester",
+ "productName":"VPN Tester",
+ "version":"0.1.0",
+ "private":true,
+ "main":"main.js",
+ "scripts":{"test":"node --test test/*.test.js"}
+}

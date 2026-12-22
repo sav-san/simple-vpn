@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'none'"
+    />
+    <title>VPN Tester</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="jsQR.js" defer></script>
+    <script src="countries.js" defer></script>
+    <script src="ui.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <img src="app.ico" alt="" />VPN Tester 0.1.0 <span></span
+      ><button data-a="min" title="Свернуть"></button><button data-a="max" title="Развернуть"></button
+      ><button data-a="hide" title="Скрыть в трей"></button>
+    </header>
+    <main>
+      <nav></nav>
+      <section id="left">
+        <div id="servers">
+          <h1>Серверы</h1>
+          <div class="tools">
+            <label id="searchBox"
+              ><input id="search" placeholder="Введите текст для поиска" autocomplete="off" /><span></span
+            ></label>
+            <button data-a="test" title="Тест пинга"></button
+            ><button data-a="listMenu" title="Действия с серверами"></button>
+          </div>
+          <div id="groups"></div>
+        </div>
+        <div id="page" hidden></div>
+      </section>
+      <section id="right">
+        <svg
+          class="waves"
+          width="100%"
+          height="100%"
+          preserveAspectRatio="none"
+          viewBox="0 0 472 632"
+          aria-hidden="true"
+        >
+          <defs>
+            <linearGradient id="w1" x1="0" x2="1" y1=".5" y2=".02">
+              <stop stop-color="#30313c" stop-opacity=".02" />
+              <stop offset="1" stop-color="#464b5b" stop-opacity=".14" />
+            </linearGradient>
+            <linearGradient id="w2" x1="0" x2=".8" y1=".5" y2="0">
+              <stop stop-color="#5a6171" stop-opacity=".13" />
+              <stop offset="1" stop-color="#202129" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+          <path
+            fill="url(#w1)"
+            d="M55 0H472V380C420 251 458 167 370 81S239 103 274 212C168 186 100 113 55 0"
+          />
+          <path fill="url(#w2)" d="M0 0H55C157 275 348 120 472 373V632H326C253 324 0 355 0 0" />
+          <path fill="url(#w1)" d="M0 315C145 413 225 395 326 632H148C67 576 18 545 0 498Z" />
+        </svg>
+        <div id="modeBox">
+          <select id="mode" aria-label="Режим маршрутизации">
+            <option value="mixed">Смешанный</option>
+            <option value="vpn">Всё через VPN</option>
+            <option value="direct">Всё напрямую</option>
+          </select>
+        </div>
+        <div id="dial">
+          <div class="ring"></div>
+          <div class="dots"></div>
+          <button id="power" data-a="power">
+            <span id="powerIcon"></span><span id="status"></span><time id="timer"></time>
+          </button>
+        </div>
+        <div id="note"></div>
+        <div id="bottom">
+          <div id="target"></div>
+          <button class="primary" data-a="test" id="ping">Тест пинга</button>
+        </div>
+      </section>
+    </main>
+    <dialog></dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>
