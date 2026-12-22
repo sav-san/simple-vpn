@@ -1,6 +1,8 @@
 # VPN Tester 0.1.0
 
-[Скачать ZIP для Windows x64, 194 МиБ](https://github.com/sav-san/vpn-alternative/releases/download/v0.1.0/VPN-Tester-0.1.0-x64.zip) · [Релиз и контрольная сумма](https://github.com/sav-san/vpn-alternative/releases/tag/v0.1.0)
+[Скачать ZIP для Windows x64, 194 МиБ](https://github.com/sav-san/vpn-alternative/raw/14f279b4f05b027f7c377773126902f4458fdf8d/VPN-Tester-0.1.0-x64.zip) · [Релиз и контрольная сумма](https://github.com/sav-san/vpn-alternative/releases/tag/v0.1.0)
+
+[Открыть файл на GitHub](https://github.com/sav-san/vpn-alternative/blob/windows-x64/VPN-Tester-0.1.0-x64.zip) и нажать **Download raw file**. Ветка `windows-x64` содержит готовую сборку в Git LFS. Для загрузки через Git выполните `git lfs pull` в этой ветке.
 
 Распакуйте ZIP и запустите установщик из извлечённой папки. Версия для тестирования. Установка в Windows пока не проверена.
 
