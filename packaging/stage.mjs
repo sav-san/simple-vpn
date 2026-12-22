@@ -16,6 +16,8 @@ for (const file of [
   'package.json',
   'index.html',
   'ui.js',
+  'analytics.js',
+  'processes.js',
   'style.css',
   'preload.js',
   'main.js',
@@ -24,7 +26,16 @@ for (const file of [
   'config.js',
 ])
   fs.copyFileSync(join(root, file), join(app, file));
-for (const file of ['service.js', 'profiles.js', 'monitor.js', 'engine.js', 'channel.js', 'config.js'])
+for (const file of [
+  'service.js',
+  'eligibility.js',
+  'traffic.js',
+  'profiles.js',
+  'monitor.js',
+  'engine.js',
+  'channel.js',
+  'config.js',
+])
   fs.copyFileSync(join(root, file), join(agent, file));
 for (const file of ['node.exe', 'Node-LICENSE', 'sing-box-v1.13.21-source.tar.gz'])
   fs.copyFileSync(join(build, file), join(agent, file));
@@ -68,8 +79,8 @@ for (const group of R.Resource.IconGroupEntry.fromEntries(res.entries))
     icon.icons.map((item) => item.data),
   );
 for (const vi of R.Resource.VersionInfo.fromEntries(res.entries)) {
-  vi.setFileVersion(0, 1, 0, 0, 1033);
-  vi.setProductVersion(0, 1, 0, 0, 1033);
+  vi.setFileVersion(0, 1, 1, 0, 1033);
+  vi.setProductVersion(0, 1, 1, 0, 1033);
   vi.setStringValues(
     { lang: 1033, codepage: 1200 },
     {

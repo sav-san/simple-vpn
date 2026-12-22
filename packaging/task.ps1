@@ -1,4 +1,4 @@
-param([ValidateSet("Install","Remove")][string]$Mode)
+param([Parameter(Mandatory)][ValidateSet("Install","Upgrade","Remove")][string]$Mode)
 $ErrorActionPreference = 'Stop'
 $name = 'VPN Tester - Network'
 $root = $PSScriptRoot
@@ -7,20 +7,94 @@ $script = Join-Path $root 'service.js'
 $base = Split-Path $root -Parent
 $control = Join-Path $root 'control'
 $private = Join-Path $root 'private'
+$session = Join-Path $control 'session.json'
+$arguments = '"' + $script + '"'
 
-if ($Mode -eq 'Remove') {
-    $old = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
-    if ($old -and ($old.Actions.Execute -eq $exe)) {
-        Stop-ScheduledTask -InputObject $old
-        Unregister-ScheduledTask -InputObject $old -Confirm:$false
-    }
-    # Only processes from this fixed installation directory.
-    foreach ($path in @($exe,(Join-Path $root 'core\sing-box.exe'),(Join-Path $base 'VPN Tester.exe'))) {
-        $p = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $path }
-        foreach ($proc in $p) {
-            $item = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
-            if ($item -and $item.Path -eq $path) { $item.Kill(); $null = $item.WaitForExit(5000) }
+function Start-NetworkTask($task) {
+    # Never accept the previous instance's control file as proof of startup.
+    $before = if (Test-Path -LiteralPath $session) { [IO.File]::ReadAllText($session) }
+    Start-ScheduledTask -InputObject $task
+    for ($n = 0; $n -lt 100; $n++) {
+        Start-Sleep -Milliseconds 200
+        if ((Test-Path -LiteralPath $session) -and [IO.File]::ReadAllText($session) -ne $before) {
+            return
         }
+    }
+    throw 'Network task failed to start'
+}
+
+function Stop-NetworkTask($task) {
+    if ($task) {
+        Stop-ScheduledTask -InputObject $task
+        for ($n = 0; $n -lt 50; $n++) {
+            $state = (Get-ScheduledTask -TaskName $name -TaskPath '\').State
+            if ($state -notin 'Running','Queued') { break }
+            Start-Sleep -Milliseconds 200
+        }
+        if ($state -in 'Running','Queued') { throw 'Network task failed to stop' }
+    }
+
+    # Stop an orphaned core only from this installation. Recheck paths by
+    # process ID because the old worker may have exited during enumeration.
+    $paths = @($exe,(Join-Path $root 'core\sing-box.exe'))
+    if ($Mode -eq 'Remove') { $paths += (Join-Path $base 'VPN Tester.exe') }
+    $processes = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -in $paths }
+    foreach ($proc in $processes) {
+        $item = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+        if ($item -and $item.Path -eq $proc.ExecutablePath -and !$item.HasExited) {
+            $item.Kill()
+            if (!$item.WaitForExit(5000)) { throw 'VPN Tester worker did not exit' }
+        }
+    }
+}
+
+if ($Mode -ne 'Install') {
+    $old = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($old -and (@($old.Actions).Count -ne 1 -or $old.Actions.Execute -ne $exe -or
+                   $old.Actions.Arguments -ne $arguments -or $old.Actions.WorkingDirectory -ne $root)) {
+        throw 'Unexpected VPN Tester task action'
+    }
+    if ($Mode -eq 'Remove') {
+        Stop-NetworkTask $old
+        if ($old) { Unregister-ScheduledTask -InputObject $old -Confirm:$false }
+        exit 0
+    }
+
+    # Upgrades retain the registered task, ACLs, subscription data, Node and
+    # sing-box. Stage first so that interrupted extraction cannot stop the VPN.
+    if (!$old -or $old.State -eq 'Disabled') { throw 'Network task missing or disabled' }
+    $staging = Join-Path $root 'pending'
+    $files = @(Get-ChildItem -LiteralPath $staging -File -Filter '*.js')
+    if ('service.js' -notin $files.Name) { throw 'Missing staged service.js' }
+    $updated = @()
+    Stop-NetworkTask $old
+    try {
+        foreach ($file in $files) {
+            $target = Join-Path $root $file.Name
+            $backup = $null
+            if ([IO.File]::Exists($target)) {
+                $backup = $file.FullName + '.previous'
+                [IO.File]::Replace($file.FullName, $target, $backup)
+            } else {
+                [IO.File]::Move($file.FullName, $target)
+            }
+            $updated += [PSCustomObject]@{ Target=$target; Source=$file.FullName; Backup=$backup }
+        }
+        Start-NetworkTask $old
+    } catch {
+        Stop-NetworkTask $old
+        foreach ($entry in $updated) {
+            if ($entry.Backup) {
+                [IO.File]::Replace($entry.Backup, $entry.Target, $entry.Source)
+            } else {
+                [IO.File]::Move($entry.Target, $entry.Source)
+            }
+        }
+        Start-NetworkTask $old
+        throw
+    }
+    foreach ($entry in $updated) {
+        if ($entry.Backup) { [IO.File]::Delete($entry.Backup) }
     }
     exit 0
 }
@@ -35,14 +109,9 @@ foreach ($dir in @($private,$control)) {
     & "$env:SystemRoot\System32\icacls.exe" $dir '/inheritance:r' '/grant:r' @grant
     if ($LASTEXITCODE -ne 0) { throw 'Could not restrict data permissions' }
 }
-$action = New-ScheduledTaskAction -Execute $exe -Argument ('"' + $script + '"') -WorkingDirectory $root
+$action = New-ScheduledTaskAction -Execute $exe -Argument $arguments -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 50 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -StartWhenAvailable
 $task = Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'VPN Tester network controller. TUN starts only when requested or automation is enabled.'
-Start-ScheduledTask -InputObject $task
-for ($n = 0; $n -lt 100; $n++) {
-    Start-Sleep -Milliseconds 200
-    if (Test-Path (Join-Path $control 'session.json')) { exit 0 }
-}
-throw 'Network task failed to start'
+Start-NetworkTask $task

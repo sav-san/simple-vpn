@@ -1,42 +1,60 @@
 :root {
   color-scheme: dark;
-  --base: #191919;
-  --bar: #1d1d1d;
-  --title: #212121;
-  --row: #232323;
-  --hover: #303030;
-  --selected: #454545;
-  --line: #444;
-  --edge: #747474;
-  --text: #fafafa;
-  --muted: #acacb0;
-  --accent: #7b70ff;
-  --hilite: #a59cff;
-  --banner: #333340;
-  --track: #454557;
-  --wing: #1d1e24;
-  --nav: #050505;
-  --danger: #ff9494;
+  --base: #101010;
+  --bar: #0b0b0b;
+  --title: #0d0d0d;
+  --row: #171717;
+  --hover: #232323;
+  --selected: #303030;
+  --line: #292929;
+  --edge: #414141;
+  --text: #f6f6f6;
+  --muted: #aaa;
+  --accent: #f2f2f2;
+  --contrast: #121212;
+  --hilite: #dedede;
+  --banner: #202020;
+  --track: #373737;
+  --wing: #0a0a0a;
+  --nav: #262626;
+  --danger: #ff9898;
+  --meter: #555;
+  --active: #89e1b5;
+  --chart: #e3e3e3;
+  --surface: #1d1d1d;
+  --rim: #414141;
+  --dial-start: #262626;
+  --dial-end: #131313;
+  --dial-shadow: #0009;
 }
 body.light {
   color-scheme: light;
-  --base: #f9f9fb;
-  --bar: #eeeef2;
-  --title: #ededf0;
+  --base: #fafafa;
+  --bar: #f4f4f4;
+  --title: #eee;
   --row: #fff;
-  --hover: #f1f0fa;
-  --selected: #e2dffe;
-  --line: #dedee8;
-  --edge: #a9a9b5;
-  --text: #191921;
-  --muted: #636373;
-  --accent: #6e5bee;
-  --hilite: #5747ce;
-  --banner: #e9e9ff;
-  --track: #d1cee8;
-  --wing: #f1f1f8;
-  --nav: #fff;
+  --hover: #f1f1f1;
+  --selected: #e2e2e2;
+  --line: #ddd;
+  --edge: #bdbdbd;
+  --text: #121212;
+  --muted: #616161;
+  --accent: #191919;
+  --contrast: #fff;
+  --hilite: #373737;
+  --banner: #ededed;
+  --track: #d2d2d2;
+  --wing: #f4f4f4;
+  --nav: #ddd;
   --danger: #b52946;
+  --meter: #c5c5c5;
+  --active: #007149;
+  --chart: #333;
+  --surface: #fcfcfc;
+  --rim: #c5c5c5;
+  --dial-start: #fff;
+  --dial-end: #e9e9e9;
+  --dial-shadow: #0002;
 }
 * {
   box-sizing: border-box;
@@ -58,6 +76,7 @@ body {
 header {
   height: 30px;
   background: var(--title);
+  border-bottom: 1px solid var(--line);
   color: var(--muted);
   font-size: 12px;
   display: flex;
@@ -133,8 +152,9 @@ nav {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  padding: 2px 0;
-  gap: 4px;
+  padding: 4px 0 10px;
+  gap: 5px;
+  border-right: 1px solid var(--line);
   z-index: 5;
   overflow: hidden;
   width: 65px;
@@ -144,16 +164,29 @@ nav.expand {
   box-shadow: 10px 0 26px #0005;
 }
 nav button {
-  width: calc(100% - 5px);
+  width: calc(100% - 16px);
+  color: var(--muted);
   height: 40px;
-  margin-left: 1px;
+  margin-left: 8px;
   position: relative;
   justify-content: start;
-  padding-left: 19px;
-  gap: 26px;
+  padding-left: 14px;
+  gap: 12px;
   border-radius: 5px;
   white-space: nowrap;
   overflow: hidden;
+}
+nav:not(.expand) button {
+  justify-content: center;
+  padding-left: 0;
+}
+nav:not(.expand) button span {
+  display: none;
+}
+nav button:hover,
+.tools button:hover,
+.groupHead button:hover {
+  color: var(--text);
 }
 nav button:last-child {
   margin-top: auto;
@@ -161,6 +194,7 @@ nav button:last-child {
 }
 nav button.active {
   background: var(--nav);
+  color: var(--text);
 }
 nav button.active:before,
 .server.selected:before {
@@ -169,12 +203,12 @@ nav button.active:before,
   left: 0;
   top: 30%;
   height: 40%;
-  width: 4px;
+  width: 3px;
   border-radius: 4px;
   background: var(--accent);
 }
 #left {
-  padding: 21px 22px 16px 24px;
+  padding: 19px 16px 16px 22px;
   overflow: hidden;
 }
 #servers,
@@ -188,19 +222,19 @@ h1 {
   line-height: 32px;
   font-weight: 600;
   letter-spacing: -0.3px;
-  margin: 0 0 7px;
+  margin: 0 0 12px;
 }
 .tools {
   display: flex;
   align-items: center;
   gap: 3px;
-  padding-right: 15px;
-  margin-bottom: 8px;
+  padding-right: 7px;
+  margin-bottom: 12px;
   color: var(--muted);
 }
 .tools button,
 .groupHead button {
-  width: 26px;
+  width: 30px;
   height: 30px;
   color: var(--muted);
 }
@@ -211,8 +245,10 @@ h1 {
   display: flex;
   align-items: center;
   flex: 1;
-  padding-right: 6px;
-  margin-right: 2px;
+  padding-right: 10px;
+  margin-right: 3px;
+  background: var(--row);
+  border-radius: 7px;
 }
 #searchBox:focus-within {
   border-color: var(--accent);
@@ -242,8 +278,43 @@ h1 {
   scrollbar-color: var(--edge) transparent;
 }
 #groups {
-  background: var(--bar);
+  background: var(--base);
 }
+.group {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.groupHead .groupTitle small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.groupTitle b {
+  font-weight: 600;
+}
+.server:last-child {
+  border-bottom: 0;
+}
+.server > svg {
+  color: var(--muted);
+}
+.server .name {
+  font-weight: 500;
+  line-height: 1.35;
+}
+.server.excluded .label {
+  color: var(--muted);
+}
+.blocked {
+  display: inline-flex;
+  color: var(--muted);
+}
+.tools button:hover,
+.groupHead button:not(.groupTitle):hover {
+  background: var(--selected);
+}
+
 .group {
   margin-bottom: 7px;
 }
@@ -252,7 +323,7 @@ h1 {
   display: flex;
   align-items: center;
   padding: 0 7px;
-  height: 45px;
+  height: 51px;
 }
 .groupHead .groupTitle {
   flex: 1;
@@ -285,7 +356,7 @@ small,
 }
 .quota {
   background: var(--banner);
-  padding: 5px 12px;
+  padding: 7px 12px;
   font-size: 11px;
   display: flex;
   gap: 11px;
@@ -293,10 +364,10 @@ small,
 }
 .quota .meter {
   flex: 1;
-  border: 1px solid #9393bc;
+  border: 1px solid var(--edge);
   border-radius: 5px;
   text-align: center;
-  background: linear-gradient(to right, #8989b1 var(--fill), transparent var(--fill));
+  background: linear-gradient(to right, var(--meter) var(--fill), transparent var(--fill));
 }
 .quota svg {
   color: var(--hilite);
@@ -331,15 +402,17 @@ small,
 .server .meta {
   display: block;
   margin-top: 3px;
-  font-size: 10px;
+  font-size: 10.5px;
+  letter-spacing: 0.25px;
   text-transform: uppercase;
 }
 .server .rtt {
-  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
   color: var(--muted);
 }
 .server .current {
-  color: var(--hilite);
+  color: var(--active);
 }
 .flag {
   width: 20px;
@@ -357,11 +430,16 @@ small,
 #right {
   position: relative;
   overflow: hidden;
-  background: var(--wing);
+  background: radial-gradient(
+    ellipse at 50% 30%,
+    color-mix(in srgb, var(--wing), var(--accent) 4%),
+    var(--wing) 63%
+  );
+  border-left: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 24px 20px 20px;
+  padding: 22px 22px 35px;
 }
 .waves {
   position: absolute;
@@ -371,9 +449,24 @@ small,
 #modeBox {
   position: relative;
   align-self: flex-end;
-  height: 32px;
-  width: min(264px, 72%);
+  height: 36px;
+  width: min(232px, 72%);
   flex-shrink: 0;
+}
+#modeBox svg {
+  position: absolute;
+  top: 10px;
+  left: 11px;
+  pointer-events: none;
+  color: var(--muted);
+}
+#mode {
+  height: 36px;
+  border-radius: 8px;
+  font-size: 13px;
+  padding-left: 36px;
+  background-color: var(--surface);
+  border: 1px solid var(--edge);
 }
 select {
   appearance: none;
@@ -389,17 +482,18 @@ select {
   background-repeat: no-repeat;
 }
 #dial {
-  width: 220px;
-  height: 220px;
+  width: 224px;
+  height: 224px;
   position: relative;
-  margin: 12px 0 12px 4px;
+  margin: clamp(12px, 4.7vh, 65px) 0 22px;
   display: grid;
   place-items: center;
   flex-shrink: 0;
 }
 #dial::before,
 .ring,
-#dial::after {
+.ring::after,
+.ticks {
   content: '';
   position: absolute;
   border-radius: 50%;
@@ -407,79 +501,91 @@ select {
 }
 #dial::before {
   inset: 0;
-  background: conic-gradient(
-    from -32deg,
-    transparent 0deg,
-    #633dbb 90deg,
-    #502b99 164deg,
-    transparent 225deg,
-    #492695 278deg,
-    transparent 300deg
-  );
-  mask: radial-gradient(closest-side, transparent calc(100% - 1.2px), black 100%);
+  border: 1px solid color-mix(in srgb, var(--muted) 24%, transparent);
 }
-#dial.busy::before {
-  animation: rotate 1.6s linear infinite;
-}
-@keyframes rotate {
-  to {
-    transform: rotate(360deg);
-  }
+.ticks {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  stroke: var(--muted);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  opacity: 0.5;
 }
 .ring {
-  inset: 20px;
-  background: linear-gradient(#24263040, #394159);
+  inset: 21px;
+  background: linear-gradient(155deg, var(--rim), var(--dial-end) 47%, var(--surface));
+  box-shadow:
+    inset 0 1px 1px #fff2,
+    0 6px 12px var(--dial-shadow);
 }
-#dial::after {
-  inset: 40px;
-  background: #1f2332;
-  border: 4px solid #2a2e3e;
-  box-shadow: inset 0 0 0 2px #4a5067;
-}
-.dots {
-  position: absolute;
-  width: 72px;
-  height: 92px;
-  bottom: 75px;
-  background: radial-gradient(circle, #938afe45 0.75px, transparent 1px) 0 0 / 6px 6px;
-  mask-image: radial-gradient(ellipse, black, transparent 72%);
-  z-index: 1;
+.ring::after {
+  inset: 11px;
+  background: var(--bar);
+  box-shadow:
+    0 1px 1px #fff2,
+    inset 0 3px 4px var(--dial-shadow);
 }
 #power {
-  width: 132px;
-  height: 132px;
+  width: 150px;
+  height: 150px;
   border-radius: 50%;
   z-index: 2;
   display: flex;
   flex-direction: column;
   gap: 0;
   position: relative;
-  color: white;
+  color: var(--text);
+  background: linear-gradient(155deg, var(--dial-start), var(--dial-end));
+  box-shadow:
+    inset 0 0 0 1px var(--rim),
+    inset 0 2px 2px #fff1,
+    0 3px 6px var(--dial-shadow);
+  transition:
+    filter 0.15s,
+    transform 0.15s,
+    box-shadow 0.15s;
 }
 #power:hover {
-  background: #857fff12;
+  filter: brightness(1.13);
+  box-shadow:
+    inset 0 0 0 1px var(--muted),
+    0 2px 12px var(--dial-shadow);
+}
+#power:active {
+  transform: scale(0.97);
 }
 #powerIcon {
   display: flex;
-  color: #8578ff;
-  margin-bottom: 16px;
+  color: var(--text);
+  margin-bottom: 13px;
 }
 #dial.online #powerIcon {
-  color: #8074ff;
-  filter: drop-shadow(0 0 7px #8074ff88);
+  color: var(--active);
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--active) 30%, transparent));
+}
+#dial.online .ticks {
+  opacity: 0.85;
+}
+#dial.online::before {
+  border-color: color-mix(in srgb, var(--active) 40%, transparent);
 }
 #dial.offline #powerIcon {
-  color: #ff9090;
+  color: var(--danger);
 }
 #status {
-  font-size: 10px;
-  color: #b5bbce;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hilite);
+  letter-spacing: 1px;
   text-transform: uppercase;
 }
 #timer {
-  font-size: 12px;
-  height: 16px;
-  letter-spacing: 0.25px;
+  font-size: 14px;
+  line-height: 20px;
+  margin-top: 3px;
+  letter-spacing: 0.5px;
+  font-variant-numeric: tabular-nums;
 }
 #bottom {
   position: relative;
@@ -492,14 +598,16 @@ select {
   flex-direction: column;
   align-items: center;
   gap: 9px;
-  margin-bottom: 16px;
+  margin-bottom: 0;
 }
 #target .flag {
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
 }
 #target span.name {
   max-width: 95%;
+  font-weight: 500;
+  font-size: 15px;
 }
 #note {
   position: relative;
@@ -516,11 +624,12 @@ select {
   min-width: 86px;
 }
 .primary {
-  color: white;
+  color: var(--contrast);
+  font-weight: 600;
   background: var(--accent);
 }
 .primary:hover {
-  background: #8c82ff;
+  background: var(--hilite);
 }
 .secondary,
 .delete {
@@ -534,9 +643,133 @@ select {
   color: var(--danger);
 }
 #ping {
-  height: 32px;
-  width: 192px;
+  position: relative;
+  width: 266px;
+  max-width: 100%;
+  height: 54px;
+  flex-shrink: 0;
+  padding: 0 20px;
+  gap: 12px;
+  background: var(--accent);
+  color: var(--contrast);
+  border-radius: 11px;
+  box-shadow: 0 2px 8px #0001;
+  margin-bottom: 12px;
 }
+#ping:enabled:hover {
+  background: var(--hilite);
+}
+#ping:focus-visible {
+  outline: 2px solid var(--contrast);
+  outline-offset: -4px;
+}
+#ping.measuring {
+  opacity: 1;
+  cursor: progress;
+}
+#pingIcon,
+.ping-label {
+  display: flex;
+}
+.ping-label {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+.ping-label strong {
+  font-weight: 600;
+}
+.ping-label small {
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+  opacity: 0.76;
+  white-space: nowrap;
+}
+.ping-label small:empty {
+  display: none;
+}
+.measuring #pingIcon svg {
+  display: none;
+}
+.measuring #pingIcon {
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .measuring #pingIcon {
+    animation: none;
+  }
+}
+@media (max-height: 600px) {
+  #right {
+    padding-top: 16px;
+    padding-bottom: 15px;
+  }
+  #dial {
+    margin: 8px 0 10px;
+  }
+  #target {
+    gap: 4px;
+  }
+  #target .flag {
+    width: 30px;
+    height: 30px;
+  }
+}
+.rule-add {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr 1fr;
+  gap: 6px;
+  margin: 9px 0;
+}
+.rule-add button {
+  font-size: 13px;
+  padding: 0 5px;
+  min-width: 0;
+}
+#processList {
+  max-height: min(310px, 44vh);
+  overflow: auto;
+  scrollbar-width: thin;
+  margin: 6px 0;
+}
+.process {
+  display: flex;
+  justify-content: flex-start;
+  width: 100%;
+  text-align: left;
+  padding: 9px;
+  gap: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.process > span {
+  display: block;
+  min-width: 0;
+}
+.process b {
+  font-weight: 600;
+  font-size: 13px;
+}
+.process small {
+  margin-left: 10px;
+}
+.process span span {
+  display: block;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .empty {
   height: 100%;
   min-height: 180px;
@@ -605,7 +838,7 @@ p {
 }
 .toggle::after {
   content: '';
-  background: white;
+  background: var(--muted);
   position: absolute;
   top: 3px;
   left: 3px;
@@ -618,6 +851,7 @@ p {
 }
 .toggle.on::after {
   left: 21px;
+  background: var(--contrast);
 }
 .rule {
   margin-bottom: 5px;
@@ -726,4 +960,140 @@ dialog .row {
   font-size: 12px;
   margin: 10px 0;
   overflow-wrap: anywhere;
+}
+:root {
+  --marker: #e2af6f;
+}
+body.light {
+  --marker: #986223;
+}
+.analysis-title h1 {
+  margin-bottom: 0;
+}
+.segments {
+  display: flex;
+  padding: 3px;
+  gap: 2px;
+  background: var(--bar);
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.segments button {
+  height: 24px;
+  padding: 0 9px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.segments [aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--text);
+  font-weight: 600;
+}
+.chart {
+  margin-bottom: 10px;
+  padding: 12px 14px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--row);
+}
+.chart h2,
+.eventHeading h2 {
+  margin: 0;
+  font-size: 15px;
+}
+.chart .row {
+  margin-bottom: 0;
+}
+.legend {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  margin: 8px 0 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.legend span,
+.eventHeading h2 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.legend b {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.legend span:before,
+.eventHeading h2:before {
+  content: '';
+  display: block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--chart);
+}
+.legend span:last-child:before {
+  background: var(--active);
+}
+.eventHeading h2:before {
+  background: var(--marker);
+}
+.plot {
+  position: relative;
+  cursor: crosshair;
+}
+.plot svg {
+  display: block;
+  width: 100%;
+  height: 88px;
+}
+.axis,
+.eventHeading,
+.event {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.axis {
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.plot output {
+  position: absolute;
+  top: 15px;
+  padding: 6px;
+  border-radius: 4px;
+  background: var(--base);
+  border: 1px solid var(--edge);
+  font-size: 11px;
+  pointer-events: none;
+}
+.eventHeading {
+  margin: 14px 0 6px;
+}
+.event {
+  padding: 7px 0;
+  gap: 14px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+}
+.event time {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.event .name {
+  flex: 1;
+}
+.event .flag {
+  width: 16px;
+  height: 16px;
+  vertical-align: middle;
+  margin-right: 5px;
+}
+.method {
+  font-size: 11px;
+  margin-top: 12px;
 }

@@ -7,39 +7,41 @@ const esc = (value) =>
   );
 const glyphs = {
   min: 'M4 12h16',
-  max: 'M5 5H19V19H5Z',
-  hide: 'M5 5l14 14M19 5L5 19',
-  expand: 'M3 12h18m-8-8 8 8-8 8',
-  collapse: 'M21 12H3m8-8-8 8 8 8',
-  add: 'M8 3H16Q21 3 21 8V16Q21 21 16 21H8Q3 21 3 16V8Q3 3 8 3ZM12 8v8m-4-4h8',
+  max: 'M5 5h14v14H5Z',
+  hide: 'M5 5l14 14M19 5 5 19',
+  expand: 'M4 5h16M4 12h16M4 19h11',
+  collapse: 'M19 12H5m6-6-6 6 6 6',
+  add: 'M7 3h10a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4ZM8 12h8m-4-4v8',
   servers:
-    'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M3 12h18M12 3C6 7 6 17 12 21C18 17 18 7 12 3M5 7.5q7 3 14 0M5 16.5q7-3 14 0',
+    'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0ZM2.5 12h19M12 2.5c-5.3 5.2-5.3 13.8 0 19 5.3-5.2 5.3-13.8 0-19Z',
   settings:
-    'M9.6 4l.7-2h3.4l.7 2 2 .9 2-.9 2.4 2.5-.9 2 .9 2 1.2.5v3l-1.6.7-.7 2 .7 1.7L18 21l-2-.9-1.7.7-.6 1.2h-3.4l-.7-1.6-2-.7-1.8.8L3.5 18l.8-1.9-.7-1.9L2 13.5v-3L4 9.6l.6-1.8-.9-1.9L6.2 3.6l1.9 1zM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
-  auto: 'M9 3h6q7 0 7 7v4q0 7-7 7H9q-7 0-7-7v-4q0-7 7-7M5 14h4l2-4 3 6 1-2h4',
-  logs: 'M6 4 3 7l3 3M9 4l3 3-3 3M15 4h2q4 0 4 4v9q0 4-4 4H7q-4 0-4-4v-4',
-  about: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v5m0-8v.4',
+    'M10 2h4l.6 2.4 1.8.8 2.2-1.3 2.8 2.9-1.2 2.1.7 1.7 2.1.6v3.6l-2.1.6-.7 1.7 1.2 2.1-2.8 2.9-2.2-1.3-1.8.8L14 24h-4l-.6-2.4-1.8-.8-2.2 1.3-2.8-2.9 1.2-2.1-.7-1.7-2.1-.6v-3.6l2.1-.6.7-1.7-1.2-2.1 2.8-2.9 2.2 1.3 1.8-.8ZM15.6 13a3.6 3.6 0 1 1-7.2 0 3.6 3.6 0 1 1 7.2 0Z',
+  analytics: 'M3 3v15a3 3 0 0 0 3 3h15M8 16v-5m5 5V5m5 11V8',
+  process:
+    'M4 3.5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2ZM8 21h8m-4-3v3M5 11h3l2-4 3.5 7 2-3H19',
+  blocked: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM6 6l12 12',
+  auto: 'M2 12h4.5l3.3-9 4.5 18 3.1-9H22',
+  logs: 'M6 3.5h12a3 3 0 0 1 3 3v11a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-11a3 3 0 0 1 3-3ZM7 9l3 3-3 3m6 0h4',
+  about: 'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0ZM12 11v5m0-8v.1',
   close: 'M6 6l12 12M6 18 18 6',
-  search: 'M19 11a8 8 0 1 1-16 0 8 8 0 1 1 16 0M17 17l4 4',
-  test: 'M5 19a9 9 0 1 1 14 0M12 14l5-6',
-  more: 'M5 12h.2M12 12h.2M19 12h.2',
+  search: 'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0Zm-2.1 5.4 5 5',
+  test: 'M3.3 18a10 10 0 1 1 17.4 0M12 14l4.4-5.2M12 13a1 1 0 1 1 0 2 1 1 0 1 1 0-2Z',
+  more: 'M5 12h.05M12 12h.05M19 12h.05',
   down: 'M6 9l6 6 6-6',
-  next: 'M10 7l5 5-5 5',
-  refresh: 'M20 5v6h-6M4 19v-6h6M20 11A8 8 0 0 0 5 8M4 13a8 8 0 0 0 15 3',
-  power: 'M12 2v10M6.5 5a9 9 0 1 0 11 0',
-  folder: 'M2 6q0-2 2-2h5l2 3h9q2 0 2 2v9q0 2-2 2H4q-2 0-2-2z',
-  file: 'M5 3H14L19 8V21H5ZM14 3V8H19M9 12h6M9 16h6',
+  next: 'M9 6l6 6-6 6',
+  refresh: 'M21 5v5h-5M3 19v-5h5M21 10a9.2 9.2 0 0 0-16.5-3.2M3 14a9.2 9.2 0 0 0 16.5 3.2',
+  power: 'M12 2.5v9M6.5 5.6a8.8 8.8 0 1 0 11 0',
+  route:
+    'M4 19h2c5 0 7-14 12-14h3m-3-3 3 3-3 3M4 5h2c1.7 0 3 1.6 4.1 3.2M14 16c1.2 1.7 2.5 3 4 3h3m-3-3 3 3-3 3',
+  folder:
+    'M4.5 4.5H10L12.5 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2.5 2.5 0 0 1 2.5-2.5ZM2 10h20',
+  file: 'M6.5 2.5H14l5.5 5.6v11.4a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2ZM14 2.5v6h5.5M9 13h6m-6 4h4',
 };
-const icon = (name, size = 20) =>
-  '<svg class="i" width="' +
-  size +
-  '" height="' +
-  size +
-  '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="' +
-  (name === 'more' ? 3.5 : name === 'power' ? 2 : 1.45) +
-  '"><path d="' +
-  glyphs[name] +
-  '"/></svg>';
+function icon(name, size = 20) {
+  const stroke = name === 'more' ? 3.3 : size > 24 ? 1.7 : 1.85;
+  const view = name === 'settings' ? '-1 0 26 26' : '0 0 24 24';
+  return `<svg aria-hidden="true" class="i" width="${size}" height="${size}" viewBox="${view}" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="${stroke}"><path d="${glyphs[name]}"/></svg>`;
+}
 const btn = (a, label, cls = 'secondary', id = '') =>
   '<button class="' + cls + '" data-a="' + a + '" data-id="' + esc(id) + '">' + label + '</button>';
 const smallBtn = (a, title, glyph, id = '') =>
@@ -94,11 +96,12 @@ function modal(title, body, actions = '') {
 }
 async function send(cmd, data) {
   if (pending) throw Error('Дождитесь завершения операции.');
-  pending = true;
+  pending = cmd;
   seq++;
   try {
     state = await call(cmd, data);
     disconnected = '';
+    seq++;
     dlg.close();
   } finally {
     pending = false;
@@ -106,7 +109,7 @@ async function send(cmd, data) {
   }
 }
 async function poll() {
-  if (!pending) {
+  if (!pending || pending === 'pick') {
     const version = seq;
     try {
       const fresh = await call('state');
@@ -119,11 +122,13 @@ async function poll() {
     } catch (e) {
       if (version === seq) {
         disconnected = e.message;
-        renderRight();
+        render();
       }
     }
   }
-  setTimeout(poll, 1100);
+  const measuring = (state.test && !state.test.finished) || (state.check?.started && !state.check.finished);
+  const nearDeadline = state.check?.nextAt && state.check.nextAt - Date.now() < 1300;
+  setTimeout(poll, measuring || nearDeadline ? 300 : 1000);
 }
 function options(patch) {
   const { mode, auto, defaultRoute, rules } = state;
@@ -154,6 +159,7 @@ function nav() {
     ['servers', 'Серверы'],
     ['settings', 'Настройки'],
     ['auto', 'Автоматизация'],
+    ['analytics', 'Аналитика'],
     ['logs', 'Журнал'],
     ['about', 'О приложении'],
   ];
@@ -168,8 +174,10 @@ function nav() {
         '" data-a="' +
         a +
         '">' +
-        icon(a === 'expand' && expanded ? 'collapse' : a, a === 'about' ? 19 : 22) +
+        icon(a === 'expand' && expanded ? 'collapse' : a, a === 'about' ? 18 : 21) +
+        '<span>' +
         t +
+        '</span>' +
         '</button>',
     )
     .join('');
@@ -233,7 +241,6 @@ function renderGroups() {
           g.id,
         ) +
         (g.remote ? smallBtn('refresh', 'Обновить подписку', 'refresh', g.id) : '') +
-        smallBtn('test', 'Проверить все серверы', 'test') +
         smallBtn('group', 'О группе', 'more', g.id) +
         '</div>' +
         (closed
@@ -241,6 +248,7 @@ function renderGroups() {
           : quota +
             ss
               .map((s) => {
+                const excluded = state.auto && s.eligible === false;
                 const chosen = (state.activeId || state.selectedId) === s.id;
                 return btn(
                   'pick',
@@ -250,12 +258,21 @@ function renderGroups() {
                     '</span><span class="meta">' +
                     esc([s.protocol, s.transport, s.security].filter(Boolean).join(' / ')) +
                     '</span></span><span class="rtt ' +
-                    (s.id === state.activeId ? 'current' : '') +
+                    (!disconnected &&
+                    s.id === state.activeId &&
+                    state.phase === 'online' &&
+                    state.mode !== 'direct'
+                      ? 'current'
+                      : '') +
                     '">' +
                     rtt(state.pings[s.id]) +
                     '</span>' +
-                    icon('next', 16),
-                  'server' + (chosen ? ' selected' : ''),
+                    (excluded
+                      ? '<span class="blocked" title="Исключён из автоматизации">' +
+                        icon('blocked', 15) +
+                        '</span>'
+                      : icon('next', 15)),
+                  'server' + (chosen ? ' selected' : '') + (excluded ? ' excluded' : ''),
                   s.id,
                 );
               })
@@ -277,42 +294,112 @@ function renderGroups() {
         '</div>');
   box.scrollTop = prev;
 }
+let clockInterval;
+function renderClock(phase) {
+  const timer = $('#timer');
+  const connected =
+    state.activeId &&
+    state.started > 0 &&
+    state.mode !== 'direct' &&
+    ['online', 'testing', 'switching', 'degraded'].includes(phase);
+  timer.hidden = !connected;
+  if (!connected) {
+    clearInterval(clockInterval);
+    clockInterval = undefined;
+    timer.textContent = '';
+    return;
+  }
+  updateClock();
+  clockInterval ??= setInterval(updateClock, 1000);
+}
 function updateClock() {
-  const seconds = state.started ? Math.max(0, Math.floor((Date.now() - state.started) / 1000)) : 0;
+  const seconds = Math.max(0, Math.floor((Date.now() - state.started) / 1000));
   $('#timer').textContent = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map((n) => String(n).padStart(2, '0'))
     .join(':');
 }
+function renderPing() {
+  const button = $('#ping');
+  const { check, test } = state;
+  const now = Date.now();
+  const runningTest = test && !test.finished;
+  const runningCheck = check?.started && !check.finished;
+  const running = runningTest ? test : runningCheck ? check : null;
+  const last = (test?.finished || 0) > (check?.finished || 0) ? test : check;
+  const auto = (job) => job?.kind === 'startup' || job?.kind === 'health';
+  const elapsed = (ms) =>
+    ms > 0 && ms < 100 ? ms + ' мс' : (Math.max(0, ms) / 1000).toFixed(1).replace('.', ',') + ' с';
+  let label = 'Тест пинга';
+  const details = [];
+  if (running) {
+    label = auto(running) ? 'Автопроверка' : 'Проверка пинга';
+    if (running.total) label += ' · ' + running.done + ' / ' + running.total;
+    details.push(elapsed(now - running.started));
+    if (runningTest && runningCheck) details.push(auto(check) ? 'Идёт автопроверка' : 'Выбор сервера');
+  } else if (last?.finished) {
+    if (last.error) label = last.error;
+    else if (auto(last) && now - last.finished < 2200) label = 'Автопроверка завершена';
+    details.push(
+      new Date(last.finished).toLocaleTimeString('ru-RU'),
+      elapsed(last.finished - last.started),
+    );
+  }
+  if (check?.nextAt && !runningCheck) {
+    const secs = Math.max(0, Math.ceil((check.nextAt - now) / 1000));
+    details.unshift(secs ? 'Авто через ' + secs + ' с' : 'Автопроверка');
+  }
+  button.disabled = !!running || !!disconnected;
+  button.classList.toggle('measuring', !!running && !disconnected);
+  const heading = button.querySelector('strong'),
+    detail = button.querySelector('small');
+  if (disconnected) label = 'Тест пинга';
+  const description = disconnected ? 'Нет связи' : details.join(' · ');
+  if (heading.textContent !== label) heading.textContent = label;
+  if (detail.textContent !== description) detail.textContent = description;
+}
+
 function renderRight() {
   const s = all().find((v) => v.id === (state.activeId || state.selectedId));
   const phase = disconnected ? 'offline' : state.phase;
-  const busy = phase === 'testing' || phase === 'switching';
+  const active = state.wanted && state.activeId && !['offline', 'stopped'].includes(phase);
+  const direct = active && state.mode === 'direct';
+  const connecting = state.wanted && !active && phase !== 'offline';
   $('#mode').value = state.mode;
-  $('#dial').className = busy ? 'busy' : phase;
+  $('#dial').className = direct
+    ? 'direct'
+    : active
+      ? 'online'
+      : phase === 'offline'
+        ? 'offline'
+        : 'stopped';
   $('#status').textContent = disconnected
     ? 'Нет связи'
-    : {
-        testing: 'Проверка',
-        switching: 'Смена сервера',
-        online: state.mode === 'direct' ? 'Напрямую' : 'Подключён',
-        stopped: 'Отключён',
-        degraded: 'Проверка сети',
-        offline: 'Нет сети',
-      }[phase];
-  $('#power').title =
-    state.wanted || busy ? 'Отключить' : state.auto ? 'Выбрать самый быстрый сервер' : 'Подключить';
+    : phase === 'offline'
+      ? 'Нет соединения'
+      : direct
+        ? 'Напрямую'
+        : active
+          ? 'Подключён'
+          : connecting
+            ? 'Подключение'
+            : 'Отключён';
+  $('#power').title = state.wanted ? 'Отключить' : 'Подключить';
+  $('#power').setAttribute('aria-pressed', String(!!active && !direct));
   $('#note').textContent =
     disconnected ||
-    (['degraded', 'offline', 'testing', 'switching'].includes(phase)
-      ? state.reason
+    (phase === 'offline'
+      ? state.reason || 'Сервер недоступен'
       : state.mode === 'direct'
         ? 'Трафик приложений идёт напрямую'
         : '');
-  $('#target').innerHTML =
-    flag(s?.name, 24) + '<span class="name">' + esc(s ? stripFlag(s.name) : 'Сервер не выбран') + '</span>';
-  $('#ping').textContent = busy ? 'Проверка…' : 'Тест пинга';
-  $('#ping').disabled = busy;
-  updateClock();
+  const target = s
+    ? stripFlag(s.name)
+    : state.auto && all().length
+      ? 'Автовыбор сервера'
+      : 'Сервер не выбран';
+  $('#target').innerHTML = flag(s?.name, 24) + '<span class="name">' + esc(target) + '</span>';
+  renderPing();
+  renderClock(phase);
 }
 const toggle = (a, on) =>
   '<button data-a="' +
@@ -339,6 +426,10 @@ function choose(a, v, index = '') {
 }
 function renderPage() {
   let title, html;
+  if (page === 'analytics') {
+    analytics.mount($('#page'), call);
+    return;
+  }
   if (page === 'settings') {
     title = 'Настройки';
     html =
@@ -352,9 +443,10 @@ function renderPage() {
       '<div class="row setting"><div>Остальной трафик</div>' +
       choose('default', state.defaultRoute) +
       '</div>' +
-      '<div class="row">' +
-      btn('rule', icon('file', 16) + 'Добавить .exe', 'secondary', 'file') +
-      btn('rule', icon('folder', 17) + 'Добавить папку', 'primary', 'folder') +
+      '<div class="rule-add">' +
+      btn('rule', icon('file', 16) + 'Файл .exe', 'secondary', 'file') +
+      btn('processes', icon('process', 17) + 'Из процессов', 'primary') +
+      btn('rule', icon('folder', 17) + 'Папка', 'secondary', 'folder') +
       '</div>' +
       state.rules
         .map(
@@ -377,23 +469,14 @@ function renderPage() {
       toggle('toggleAuto', state.auto) +
       '</div>' +
       '<p>При включении и при загрузке Windows VPN Tester подключает доступный сервер с наименьшей задержкой. Вход в систему не требуется.</p>' +
-      '<h2>Смена сервера</h2><p>Проверка каждые 15 секунд. После двух ошибок подряд клиент проверит следующий сервер рейтинга и переключится на него. Если сеть пропала, проверки продолжатся.</p>' +
-      '<p>Отключение кнопкой питания приостанавливает подключение до следующего ручного запуска VPN или перезагрузки ПК.</p>' +
-      '<h2>Рейтинг по задержке</h2>' +
-      all()
-        .filter((s) => state.pings[s.id] >= 0)
-        .sort((a, b) => state.pings[a.id] - state.pings[b.id])
-        .map(
-          (s) =>
-            '<div class="row setting"><span class="name">' +
-            esc(s.name) +
-            '</span><span class="accent">' +
-            (s.id === state.activeId ? 'Активен · ' : '') +
-            rtt(state.pings[s.id]) +
-            '</span></div>',
-        )
-        .join('') +
-      btn('test', 'Проверить серверы');
+      '<h2>Доступные серверы</h2><p>Автоматизация выбирает зарубежные серверы по названию и адресу узла. Россия, Казахстан, «Обход LTE» и узлы с неизвестной локацией исключены. Фактический выходной IP не проверяется.</p>' +
+      '<div class="row setting"><span>Доступно для автовыбора</span><strong>' +
+      all().filter((v) => v.eligible).length +
+      ' из ' +
+      all().length +
+      '</strong></div>' +
+      '<h2>Смена сервера</h2><p>После двух ошибок подряд клиент попробует следующий доступный сервер. Если сеть пропала, он продолжит искать соединение.</p>' +
+      '<p>Отключение кнопкой питания приостанавливает подключение до следующего ручного запуска VPN или перезагрузки ПК.</p>';
   } else if (page === 'logs') {
     title = 'Журнал';
     html =
@@ -410,7 +493,7 @@ function renderPage() {
   } else {
     title = 'VPN Tester';
     html =
-      '<p>Версия 0.1.0 · Windows x64 · sing-box 1.13.21</p><h2>Подключение</h2><p>Добавьте профиль через «+». Выберите сервер и нажмите кнопку питания. Включите автоматизацию для запуска вместе с ПК.</p><h2>Важные ограничения</h2><p>VPN меняет маршруты для всех пользователей компьютера. Во время перезапуска или аварийного завершения ядра трафик может идти напрямую. Постоянной блокировки сети нет.</p><p>Проверки задержки выполняются через серверы с помощью HTTPS-запросов к www.gstatic.com. DNS использует Cloudflare. В смешанном режиме DNS приложений по умолчанию идёт через VPN.</p><p>Крестик сворачивает окно в трей. Фоновая задача работает независимо от окна.</p>';
+      '<p>Версия 0.1.1 · Windows x64 · sing-box 1.13.21</p><h2>Подключение</h2><p>Добавьте профиль через «+». Выберите сервер и нажмите кнопку питания. Включите автоматизацию для запуска вместе с ПК.</p><h2>Важные ограничения</h2><p>VPN меняет маршруты для всех пользователей компьютера. Во время перезапуска или аварийного завершения ядра трафик может идти напрямую. Постоянной блокировки сети нет.</p><p>Проверки задержки выполняются через серверы с помощью HTTPS-запросов к www.gstatic.com. DNS использует Cloudflare. В смешанном режиме DNS приложений по умолчанию идёт через VPN.</p><p>Крестик сворачивает окно в трей. Фоновая задача работает независимо от окна.</p>';
   }
   const prev = $('#content')?.scrollTop || 0;
   $('#page').innerHTML = '<h1>' + title + '</h1><div id="content">' + html + '</div>';
@@ -425,6 +508,7 @@ function render() {
   else renderPage();
 }
 function go(name) {
+  analytics.unmount();
   page = name;
   $('#page').innerHTML = '';
   render();
@@ -466,6 +550,7 @@ async function action(a, id) {
     case 'servers':
     case 'settings':
     case 'auto':
+    case 'analytics':
     case 'logs':
     case 'about':
       go(a);
@@ -562,6 +647,58 @@ async function action(a, id) {
     case 'mixed':
       await options({ mode: 'mixed' });
       break;
+    case 'processes': {
+      modal(
+        'Запущенные приложения',
+        '<div class="row"><input type="text" id="processQuery" placeholder="Поиск по названию, пути или PID">' +
+          smallBtn('processes', 'Обновить список', 'refresh') +
+          '</div><div id="processList">Получаем список…</div>' +
+          '<p>Показаны процессы с доступным путём к .exe. Для разных версий одного приложения можно добавить папку целиком.</p>',
+        btn('rule', 'Выбрать файл', 'secondary', 'file'),
+      );
+      const box = $('#processList'),
+        query = $('#processQuery');
+      query.focus();
+      let items;
+      try {
+        items = await call('processes');
+      } catch (e) {
+        if (dlg.open && box === $('#processList')) box.textContent = e.message;
+        return;
+      }
+      if (!dlg.open || box !== $('#processList')) return;
+      function filter() {
+        const q = query.value.trim().toLowerCase();
+        box.innerHTML =
+          items
+            .map(({ name, path, pid }, i) =>
+              (path + ' ' + pid).toLowerCase().includes(q)
+                ? btn(
+                    'process',
+                    icon('file', 17) +
+                      '<span><b>' +
+                      esc(name) +
+                      '</b><small>PID ' +
+                      esc(pid) +
+                      '</small><span>' +
+                      esc(path) +
+                      '</span></span>',
+                    'process',
+                    i,
+                  )
+                : '',
+            )
+            .join('') || '<p>Нет подходящих процессов</p>';
+      }
+      query.oninput = filter;
+      box.onclick = (event) => {
+        const item = event.target.closest('button');
+        if (item)
+          action('rule', 'file').then(() => ($('#path').value = items[Number(item.dataset.id)].path));
+      };
+      filter();
+      break;
+    }
     case 'rule': {
       const folder = id === 'folder';
       modal(
@@ -575,7 +712,9 @@ async function action(a, id) {
           '">' +
           btn('browse', 'Обзор', 'secondary', id) +
           '</div>' +
-          (folder ? btn('discord', 'Вставить путь к Discord', 'menu accent') : '') +
+          (folder
+            ? btn('discord', 'Вставить путь к Discord', 'menu accent')
+            : btn('processes', 'Выбрать из процессов', 'menu accent')) +
           '<div class="row"><span>Направление</span>' +
           choose('new', state.defaultRoute === 'vpn' ? 'direct' : 'vpn') +
           '</div>',
@@ -608,7 +747,7 @@ async function action(a, id) {
       break;
     case 'power':
       if (!all().length) add();
-      else await send(state.wanted || state.phase === 'testing' ? 'stop' : 'connect');
+      else await send(state.wanted ? 'stop' : 'connect');
       break;
   }
 }
@@ -646,8 +785,21 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('change', (e) => change(e.target).catch((e) => toast(e.message)));
 $('#search').oninput = renderGroups;
-$('#searchBox span').innerHTML = icon('search', 22);
-$('#powerIcon').innerHTML = icon('power', 28);
+$('#searchBox span').innerHTML = icon('search', 18);
+$('#powerIcon').innerHTML = icon('power', 34);
+$('.ticks').innerHTML = Array.from(
+  { length: 60 },
+  (_, i) =>
+    '<path transform="rotate(' +
+    i * 6 +
+    ' 112 112)" d="M112 8v' +
+    (i % 5 ? 4 : 7) +
+    '" opacity="' +
+    (i % 5 ? 0.68 : 1) +
+    '"/>',
+).join('');
+$('#pingIcon').innerHTML = icon('test', 22);
+$('#modeBox').insertAdjacentHTML('afterbegin', icon('route', 16));
 for (const b of document.querySelectorAll('header button,.tools button'))
   b.innerHTML = icon(b.dataset.a === 'listMenu' ? 'more' : b.dataset.a, b.closest('header') ? 15 : 19);
 document.body.classList.toggle('light', localStorage.light === '1');
@@ -656,4 +808,4 @@ window.desktop.onImport((value) => {
 });
 render();
 poll();
-setInterval(updateClock, 1000);
+setInterval(renderPing, 200);

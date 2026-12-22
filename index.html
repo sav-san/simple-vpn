@@ -10,11 +10,12 @@
     <link rel="stylesheet" href="style.css" />
     <script src="jsQR.js" defer></script>
     <script src="countries.js" defer></script>
+    <script src="analytics.js" defer></script>
     <script src="ui.js" defer></script>
   </head>
   <body>
     <header>
-      <img src="app.ico" alt="" />VPN Tester 0.1.0 <span></span
+      <img src="app.ico" alt="" />VPN Tester 0.1.1 <span></span
       ><button data-a="min" title="Свернуть"></button><button data-a="max" title="Развернуть"></button
       ><button data-a="hide" title="Скрыть в трей"></button>
     </header>
@@ -27,8 +28,7 @@
             <label id="searchBox"
               ><input id="search" placeholder="Введите текст для поиска" autocomplete="off" /><span></span
             ></label>
-            <button data-a="test" title="Тест пинга"></button
-            ><button data-a="listMenu" title="Действия с серверами"></button>
+            <button data-a="listMenu" title="Действия с серверами"></button>
           </div>
           <div id="groups"></div>
         </div>
@@ -45,20 +45,17 @@
         >
           <defs>
             <linearGradient id="w1" x1="0" x2="1" y1=".5" y2=".02">
-              <stop stop-color="#30313c" stop-opacity=".02" />
-              <stop offset="1" stop-color="#464b5b" stop-opacity=".14" />
+              <stop stop-color="currentColor" stop-opacity=".002" />
+              <stop offset="1" stop-color="currentColor" stop-opacity=".04" />
             </linearGradient>
             <linearGradient id="w2" x1="0" x2=".8" y1=".5" y2="0">
-              <stop stop-color="#5a6171" stop-opacity=".13" />
-              <stop offset="1" stop-color="#202129" stop-opacity="0" />
+              <stop stop-color="currentColor" stop-opacity=".045" />
+              <stop offset="1" stop-color="currentColor" stop-opacity="0" />
             </linearGradient>
           </defs>
-          <path
-            fill="url(#w1)"
-            d="M55 0H472V380C420 251 458 167 370 81S239 103 274 212C168 186 100 113 55 0"
-          />
-          <path fill="url(#w2)" d="M0 0H55C157 275 348 120 472 373V632H326C253 324 0 355 0 0" />
-          <path fill="url(#w1)" d="M0 315C145 413 225 395 326 632H148C67 576 18 545 0 498Z" />
+          <path fill="url(#w1)" d="M159 0H472V449C426 227 277 308 159 0Z" />
+          <path fill="url(#w2)" d="M0 0H159C277 308 426 227 472 449V632H437C384 304 49 443 0 0Z" />
+          <path fill="url(#w1)" d="M0 0C49 443 384 304 437 632H248C182 522 79 531 0 402Z" />
         </svg>
         <div id="modeBox">
           <select id="mode" aria-label="Режим маршрутизации">
@@ -69,15 +66,18 @@
         </div>
         <div id="dial">
           <div class="ring"></div>
-          <div class="dots"></div>
+          <svg class="ticks" viewBox="0 0 224 224" aria-hidden="true"></svg>
           <button id="power" data-a="power">
-            <span id="powerIcon"></span><span id="status"></span><time id="timer"></time>
+            <span id="powerIcon"></span><span id="status"></span><time id="timer" hidden></time>
           </button>
         </div>
+        <button data-a="test" id="ping">
+          <span id="pingIcon"></span>
+          <span class="ping-label"><strong>Тест пинга</strong><small></small></span>
+        </button>
         <div id="note"></div>
         <div id="bottom">
           <div id="target"></div>
-          <button class="primary" data-a="test" id="ping">Тест пинга</button>
         </div>
       </section>
     </main>

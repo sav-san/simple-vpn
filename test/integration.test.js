@@ -134,12 +134,22 @@ test(
     const oldCert = process.env.SSL_CERT_FILE;
     try {
       process.env.SSL_CERT_FILE = certFile;
-      await engine.start({ servers, probeOnly: true });
+      await engine.start({
+        servers: [{ ...fast.profile, id: 'excluded' }, ...servers],
+        selectionIds: servers.map((server) => server.id),
+        selectedId: 'fast',
+        probeOnly: true,
+      });
     } finally {
       if (oldCert === undefined) delete process.env.SSL_CERT_FILE;
       else process.env.SSL_CERT_FILE = oldCert;
     }
     const selection = async () => (await engine.api('VPN', 2000)).now;
+    const totals = await engine.connections();
+    assert.equal(totals.downloadTotal, 0);
+    assert.equal(totals.uploadTotal, 0);
+    await assert.rejects(engine.select('excluded'));
+    assert.ok((await engine.probe('excluded')) >= 0);
     assert.equal(await selection(), 'WAIT');
     const monitor = new Monitor({
       ids: servers.map((server) => server.id),

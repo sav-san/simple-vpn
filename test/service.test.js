@@ -10,9 +10,13 @@ const { Service } = require('../service');
 const { atomic, request, serve } = require('../channel');
 
 const profiles = [
-  'trojan://credential-red@slow.example:443#slow',
-  'trojan://credential-blue@fast.example:443#fast',
+  'trojan://credential-red@slow.example:443#Germany',
+  'trojan://credential-blue@fast.example:443#Latvia',
 ].join('\n');
+const excludedNames = ['Россия', 'Казахстан', '[Обход LTE] Europe', 'Unknown'];
+const excluded = excludedNames
+  .map((name, i) => 'trojan://credential@node' + i + '.example:443#' + encodeURIComponent(name))
+  .join('\n');
 const folder = { kind: 'folder', path: 'C:/Apps/Discord', action: 'vpn' };
 const exe = { kind: 'file', path: 'C:/Apps/Discord/Update.exe', action: 'direct' };
 const options = { auto: true, mode: 'mixed', defaultRoute: 'direct', rules: [folder, exe] };
@@ -21,7 +25,7 @@ function fixture(t) {
   const dir = fs.mkdtempSync(join(tmpdir(), 'vpn-tester-service-'));
   const file = join(dir, 'settings.json');
   const runners = [];
-  const delays = { slow: 65, fast: 11 };
+  const delays = { Germany: 65, Latvia: 11 };
   const services = [];
   class Runner {
     constructor(binary, onExit) {
@@ -84,12 +88,130 @@ test('boot uses persisted automation and selects the fastest server over the sav
     { ...exe, path: 'C:\\Apps\\Discord\\Update.exe' },
     { ...folder, path: 'C:\\Apps\\Discord' },
   ]);
-  delays.fast = -1;
+  delays.Latvia = -1;
   await restarted.session.monitor.tick();
   assert.equal(restarted.state().phase, 'degraded');
   await restarted.session.monitor.tick();
   assert.equal(restarted.state().activeId, slow.id);
   assert.deepEqual(runners[1].selected, [fast.id, slow.id]);
+});
+
+test('automation limits startup and failover to eligible servers even after a full list test', async (t) => {
+  const { load, runners, delays } = fixture(t);
+  const service = load();
+  for (const name of excludedNames) delays[name] = 1;
+  const imported = await service.command('import', excluded + '\n' + profiles);
+  const servers = imported.groups[0].servers;
+  const blocked = servers.slice(0, excludedNames.length);
+  const [backup, fast] = servers.slice(excludedNames.length);
+  assert.deepEqual(
+    blocked.map((s) => s.name),
+    excludedNames,
+  );
+  assert.ok(blocked.every((s) => !s.eligible));
+  assert.equal(imported.selectedId, blocked[0].id);
+  await service.command('options', options);
+  await nextTurn();
+  assert.deepEqual(runners[0].opts.selectionIds, [backup.id, fast.id]);
+  assert.ok(runners[0].opts.selectionIds.includes(runners[0].opts.selectedId));
+  assert.equal(service.state().activeId, fast.id);
+  assert.equal(service.state().check.total, 2);
+  for (const s of blocked) await assert.rejects(service.command('pick', s.id), /исключён/);
+
+  await service.command('test');
+  await nextTurn();
+  for (const s of blocked) assert.equal(service.state().pings[s.id], 1);
+  delays.Latvia = -1;
+  await service.session.monitor.tick();
+  await service.session.monitor.tick();
+  assert.equal(service.state().activeId, backup.id);
+  delays.Germany = -1;
+  await service.session.monitor.tick();
+  await service.session.monitor.tick();
+  await service.session.monitor.tick(); // Retry from offline must apply the same filter.
+  assert.equal(service.state().phase, 'offline');
+  assert.equal(service.state().activeId, null);
+  assert.deepEqual(runners[0].selected, [fast.id, backup.id]);
+  const { events } = await service.command('analytics');
+  assert.deepEqual(
+    events.map((e) => e.name),
+    ['Latvia', 'Germany', null],
+  );
+});
+
+test('no eligible server leaves automation idle until import and manual mode permits excluded nodes', async (t) => {
+  const { load, runners, delays } = fixture(t);
+  const service = load();
+  delays['Россия'] = 1;
+  await service.command('options', options);
+  const state = await service.command('import', excluded);
+  const [blocked] = state.groups[0].servers;
+  assert.equal(state.phase, 'offline');
+  assert.equal(state.activeId, null);
+  assert.equal(state.selectedId, null);
+  assert.equal(runners.length, 0);
+  await assert.rejects(service.command('pick', blocked.id), /исключён/);
+  await service.command('import', profiles);
+  await nextTurn();
+  assert.equal(service.state().activeId, service.state().groups[1].servers[1].id);
+  await service.command('options', { ...options, auto: false });
+  await nextTurn();
+  const picked = await service.command('pick', blocked.id);
+  assert.equal(picked.activeId, blocked.id);
+});
+
+test('on-demand ping updates measurements without reselection or changing the health deadline', async (t) => {
+  const { load, runners, delays } = fixture(t);
+  const service = load();
+  await service.command('import', profiles);
+  await service.command('options', options);
+  await nextTurn();
+  const { activeId, started, check } = service.state();
+  const session = service.session;
+  const expectedCheck = { ...check };
+  assert.ok(check.nextAt > check.finished);
+  delays.Germany = 2;
+  await service.command('test');
+  await nextTurn();
+  const state = service.state();
+  assert.equal(state.test.done, 2);
+  assert.equal(state.test.total, 2);
+  assert.ok(state.test.finished >= state.test.started);
+  assert.equal(state.pings[state.groups[0].servers[0].id], 2);
+  assert.equal(state.activeId, activeId);
+  assert.equal(state.started, started);
+  assert.equal(service.session, session);
+  assert.deepEqual(state.check, expectedCheck);
+  assert.deepEqual(runners[0].selected, [activeId]);
+});
+
+test('power can connect while an independent probe-only list test is pending', async (t) => {
+  const { load, runners, delays } = fixture(t);
+  const service = load();
+  const imported = await service.command('import', profiles);
+  const [manual] = imported.groups[0].servers;
+  let release;
+  delays.Germany = new Promise((resolve) => {
+    release = resolve;
+  });
+  await service.command('test');
+  await nextTurn();
+  assert.equal(service.state().test.done, 1);
+  assert.equal(service.state().phase, 'stopped');
+  assert.equal(runners[0].opts.probeOnly, true);
+  delays.Germany = 65;
+  await service.command('connect');
+  await nextTurn();
+  assert.equal(service.state().activeId, manual.id);
+  assert.equal(service.state().test.finished, undefined);
+  assert.equal(runners[1].opts.probeOnly, false);
+  release(65);
+  await nextTurn();
+  assert.ok(service.state().test.finished);
+  assert.equal(runners[0].stopped, true);
+  assert.equal(runners[1].stopped, false);
+  assert.equal(service.state().activeId, manual.id);
+  assert.deepEqual(runners[1].selected, [manual.id]);
 });
 
 test('reconfiguring mixed routing retains the active choice when disabling automation', async (t) => {
@@ -130,7 +252,7 @@ test('manual stop, idle test without TUN, and reconnect use separate sessions', 
   await nextTurn();
   assert.equal(service.state().activeId, fast.id);
   assert.equal(runners[0].opts.probeOnly, false);
-  delays.slow = -1;
+  delays.Germany = -1;
   await assert.rejects(service.command('pick', slow.id), /недоступен/);
   assert.equal(service.state().activeId, fast.id);
   assert.equal(service.state().selectedId, fast.id);

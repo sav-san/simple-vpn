@@ -66,7 +66,7 @@ class Engine {
     while (!this.exited && !this.stopping && Date.now() < deadline) {
       try {
         const result = await this.api('VPN', 1000);
-        if (result.all?.includes(opts.servers[0].id) && !this.exited) {
+        if (result.all?.includes(opts.selectionIds?.[0] ?? opts.servers[0].id) && !this.exited) {
           this.ready = true;
           return;
         }
@@ -87,6 +87,15 @@ class Engine {
     });
     if (!res.ok) throw new Error('Нет ответа от сервера.');
     if (res.status !== 204) return res.json();
+  }
+  async connections() {
+    const res = await fetch('http://127.0.0.1:' + this.port + '/connections', {
+      headers: { Authorization: 'Bearer ' + this.secret },
+      signal: AbortSignal.timeout(1400),
+      redirect: 'error',
+    });
+    if (!res.ok) throw Error('Нет данных о трафике.');
+    return res.json();
   }
   async probe(id) {
     const url = encodeURIComponent('https://www.gstatic.com/generate_204');

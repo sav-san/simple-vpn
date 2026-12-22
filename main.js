@@ -2,6 +2,7 @@
 const { app, BrowserWindow, Tray, Menu, dialog, ipcMain, clipboard } = require('electron');
 const { join } = require('node:path');
 const { request } = require('./channel');
+const { listProcesses } = require('./processes');
 const { sortedRules } = require('./config');
 const control = join(process.resourcesPath, '..', 'agent', 'control');
 let win,
@@ -39,7 +40,7 @@ else {
       show: false,
       title: 'VPN Tester',
       icon,
-      backgroundColor: '#191919',
+      backgroundColor: '#101010',
       webPreferences: {
         preload: join(__dirname, 'preload.js'),
         sandbox: true,
@@ -67,6 +68,8 @@ else {
             return {};
           case 'paste':
             return { value: clipboard.readText().slice(0, 2100000) };
+          case 'processes':
+            return { value: await listProcesses() };
           case 'pickPath': {
             const folder = data === 'folder';
             const result = await dialog.showOpenDialog(win, {

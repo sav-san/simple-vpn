@@ -1,6 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-<rect x="4" y="4" width="248" height="248" rx="60" fill="#252436"/>
-<path d="M37 59h44l50 121-15 33h-12z" fill="#aaa0ff"/>
-<path d="M163 59h50l-69 154h-43z" fill="#7b70ff"/>
-<path d="M145 48l-24 62h-21l23-62z" fill="white"/>
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#303030"/>
+      <stop offset="1" stop-color="#0a0a0a"/>
+    </linearGradient>
+    <linearGradient id="fold" x2="0.6" y2="1">
+      <stop stop-color="#e0e0e0"/>
+      <stop offset="1" stop-color="#707070"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="246" height="246" rx="56" fill="url(#tile)" stroke="#545454" stroke-width="4"/>
+  <path d="M37 57h46l63 148h-45z" fill="url(#fold)"/>
+  <path d="M172 57h47l-70 148h-48zM119 57h28l-29 61-13-31z" fill="#fafafa"/>
 </svg>

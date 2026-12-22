@@ -1,4 +1,4 @@
-VPN Tester 0.1.0 - Windows x64 test build
+VPN Tester 0.1.1 - Windows x64 test build
 The application code is licensed under GNU GPL v3. See agent/core/COPYING.txt.
 The unmodified sing-box 1.13.21 release is an independent executable distributed
 with its upstream license and source archive in agent/. Build instructions:

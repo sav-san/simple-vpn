@@ -15,6 +15,7 @@ class Monitor {
     probe,
     select,
     onChange = () => {},
+    onCheck = () => {},
     intervalMs = 15000,
     concurrency = 8,
     auto = true,
@@ -34,6 +35,7 @@ class Monitor {
     this.probe = probe;
     this.select = select;
     this.onChange = onChange;
+    this.onCheck = onCheck;
     this.intervalMs = intervalMs;
     this.concurrency = concurrency;
     this.auto = auto;
@@ -50,10 +52,14 @@ class Monitor {
 
   // Serialise user actions with scheduled health checks. Stop releases the
   // caller immediately, even when a transport is still awaiting a timeout.
-  #run(action) {
+  #run(kind, action) {
     const { signal } = this.#controller;
     const job = this.#queue.then(async () => {
       if (signal.aborted) return;
+      clearTimeout(this.#timer);
+      const started = Date.now();
+      this.check = { kind, started, done: 0, total: 0 };
+      this.onCheck({ ...this.check });
       let cancel;
       const stopped = new Promise((resolve) => {
         cancel = () => resolve();
@@ -63,8 +69,12 @@ class Monitor {
         return await Promise.race([stopped, action(signal)]);
       } finally {
         signal.removeEventListener('abort', cancel);
+        if (!signal.aborted) {
+          const finished = Date.now();
+          const nextAt = this.#running && this.intervalMs > 0 ? finished + this.intervalMs : 0;
+          this.onCheck({ ...this.check, finished, nextAt });
+        }
         if (!signal.aborted && this.#running && this.intervalMs > 0) {
-          clearTimeout(this.#timer);
           this.#timer = setTimeout(() => this.tick(), this.intervalMs);
           this.#timer.unref?.();
         }
@@ -97,6 +107,8 @@ class Monitor {
   }
 
   async #measure(signal, ids = this.ids, attempts = 3) {
+    this.check.total = ids.length;
+    this.onCheck({ ...this.check });
     const pending = ids.values();
     const results = new Map();
     const worker = async () => {
@@ -108,6 +120,8 @@ class Monitor {
           if (i === 1 && samples.length === 0) break;
         }
         // Median of three, or the slower result if one attempt failed.
+        this.check.done++;
+        this.onCheck({ ...this.check });
         results.set(id, samples.sort((a, b) => a - b)[Math.floor(attempts / 2)] ?? -1);
       }
     };
@@ -116,8 +130,14 @@ class Monitor {
     this.#state.pings = { ...this.#state.pings, ...Object.fromEntries(results) };
   }
 
+  // A separate on-demand check can refresh the backup ranking without
+  // queuing behind or resetting the health-check timer.
+  useMeasurements(pings) {
+    for (const id of this.ids) if (Number.isFinite(pings[id])) this.#state.pings[id] = pings[id];
+  }
+
   testAll() {
-    return this.#run(async (signal) => {
+    return this.#run('all', async (signal) => {
       const { phase, reason } = this.#state;
       this.#update('testing', 'Проверяем задержку серверов');
       await this.#measure(signal);
@@ -143,7 +163,7 @@ class Monitor {
   }
 
   manual(id) {
-    return this.#run(async (signal) => {
+    return this.#run('manual', async (signal) => {
       if (!this.ids.includes(id)) throw new Error('Сервер не найден.');
       const { activeId, phase, reason } = this.#state;
       this.#update('switching', 'Проверяем выбранный сервер');
@@ -189,11 +209,11 @@ class Monitor {
       if (await this.#activate(id, signal, reason)) return;
       signal.throwIfAborted();
     }
-    this.#update('offline', 'Нет доступных серверов. Повторим проверку', null);
+    this.#update('offline', 'Нет доступных серверов.', null);
   }
 
   start() {
-    return this.#run(async (signal) => {
+    return this.#run('startup', async (signal) => {
       if (!this.#running) {
         this.#running = true;
         await this.#choose(signal);
@@ -203,7 +223,7 @@ class Monitor {
   }
 
   tick() {
-    return this.#run(async (signal) => {
+    return this.#run('health', async (signal) => {
       if (!this.#running) return this.snapshot();
       const { activeId } = this.#state;
       if (!activeId) {
@@ -220,7 +240,7 @@ class Monitor {
         } else if (this.auto) {
           await this.#choose(signal, activeId);
         } else {
-          this.#update('offline', 'Сервер недоступен. Повторим проверку');
+          this.#update('offline', 'Сервер недоступен.');
         }
       }
       return this.snapshot();

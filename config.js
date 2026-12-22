@@ -94,6 +94,7 @@ function processRule({ kind, path, action }) {
 function buildConfig({
   servers,
   selectedId,
+  selectionIds,
   mode = 'mixed',
   defaultRoute = 'vpn',
   rules = [],
@@ -125,6 +126,11 @@ function buildConfig({
     throw new Error('Проверьте список серверов и выбранный сервер.');
   }
 
+  // The selector only exposes eligible routes. Other outbounds can still be
+  // measured by ID without making them available for failover.
+  const allowed = selectionIds || ids;
+  if (!allowed.includes(selected) || allowed.some((id) => !ids.includes(id)))
+    throw Error('Сервер недоступен для подключения.');
   const mixed = mode === 'mixed';
   const routeRules = [{ port: 53, action: 'hijack-dns' }];
   if (mixed && !probeOnly) routeRules.push(...sortedRules(rules).map(processRule));
@@ -162,7 +168,7 @@ function buildConfig({
       {
         type: 'selector',
         tag: 'VPN',
-        outbounds: blockUntilSelected ? ['WAIT', ...ids] : ids,
+        outbounds: blockUntilSelected ? ['WAIT', ...allowed] : allowed,
         default: blockUntilSelected ? 'WAIT' : selected,
         interrupt_exist_connections: true,
       },
