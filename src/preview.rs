@@ -170,6 +170,34 @@ impl Preview {
         }
     }
 
+    fn change_option(
+        &mut self,
+        state: &mut Value,
+        data: &Value,
+        pos: Pos2,
+        key: &str,
+        value: Value,
+    ) {
+        let count = self.options.len();
+        self.click(state, data, pos);
+        assert_eq!(self.options.len(), count + 1, "{key} at {pos:?}");
+        state[key] = value;
+        let options = self.options.last().unwrap();
+        for field in [
+            "auto",
+            "rules",
+            "mode",
+            "defaultRoute",
+            "connection",
+            "tunStack",
+            "localDns",
+        ] {
+            assert_eq!(options[field], state[field], "{field}");
+        }
+        self.ui.receive("options", state.clone());
+        self.frame(state, data, vec![], None);
+    }
+
     fn click(&mut self, state: &Value, data: &Value, pos: Pos2) {
         for pressed in [true, false] {
             self.frame(
@@ -216,7 +244,7 @@ fn fixture(now: u64) -> Value {
             "usage":{"upload":0,"download":340u64*1073741824,"total":750u64*1073741824,"expire":now/1000+2419200}}],
         "phase":"online","activeId":"s0","selectedId":"s0","started":now-1092000,"wanted":true,
         "mode":"mixed","defaultRoute":"vpn","auto":true,"pings":pings,
-        "httpsHosts":["online-edu.mirea.ru","go.microsoft.com"],
+        "connection":"tun","tunStack":"auto","localDns":false,
         "rules":[{"kind":"folder","path":r"C:\Users\Alex\AppData\Local\Chat","action":"direct"}],
         "logs":[],"check":{"kind":"health","started":now-3800,"finished":now-3500,"nextAt":now+296500}
     })
@@ -300,21 +328,57 @@ fn preview() {
     app.frame(&state, &data, vec![], None);
     app.frame(&state, &data, vec![], None);
     app.click(&state, &data, pos2(32., 189.));
-    app.click(&state, &data, pos2(300., 483.));
-    app.frame(&state, &data, vec![], Some("-HTTPS"));
-    app.frame(
-        &state,
+    app.click(&state, &data, pos2(402., 216.));
+    app.change_option(&mut state, &data, pos2(404., 282.), "mode", json!("vpn"));
+    app.click(&state, &data, pos2(32., 144.));
+    app.click(&state, &data, pos2(830., 70.));
+    app.click(&state, &data, pos2(830., 164.));
+    assert_eq!(app.options.len(), 3, "cannot switch off the only route");
+    app.change_option(
+        &mut state,
         &data,
-        vec![Event::Paste("\n  example.org  \n\n".into())],
-        None,
+        pos2(830., 118.),
+        "connection",
+        json!("both"),
     );
-    app.click(&state, &data, pos2(645., 480.));
-    assert_eq!(app.options.len(), 3);
-    assert_eq!(
-        app.options[2]["httpsHosts"],
-        json!(["online-edu.mirea.ru", "go.microsoft.com", "example.org"])
+    app.frame(&state, &data, vec![], Some("-Modes"));
+    app.change_option(
+        &mut state,
+        &data,
+        pos2(830., 296.),
+        "tunStack",
+        json!("gvisor"),
     );
-    for key in ["auto", "rules", "defaultRoute", "mode"] {
-        assert_eq!(app.options[2][key], state[key]);
-    }
+    app.change_option(&mut state, &data, pos2(830., 378.), "localDns", json!(true));
+    app.change_option(
+        &mut state,
+        &data,
+        pos2(830., 164.),
+        "connection",
+        json!("proxy"),
+    );
+    app.frame(&state, &data, vec![], Some("-Proxy"));
+    app.click(&state, &data, pos2(830., 118.));
+    assert_eq!(app.options.len(), 7, "cannot disable the only proxy");
+    app.change_option(
+        &mut state,
+        &data,
+        pos2(830., 164.),
+        "connection",
+        json!("both"),
+    );
+    app.change_option(
+        &mut state,
+        &data,
+        pos2(830., 118.),
+        "connection",
+        json!("tun"),
+    );
+    app.click(&state, &data, pos2(830., 70.));
+    state["connection"] = json!("proxy");
+    state["proxyError"] = json!("Не удалось изменить системный прокси Windows.");
+    state["wanted"] = json!(true);
+    state["phase"] = json!("online");
+    state["activeId"] = json!("s0");
+    app.frame(&state, &data, vec![], Some("-ProxyError"));
 }

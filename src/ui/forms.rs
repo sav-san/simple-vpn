@@ -49,30 +49,10 @@ pub(super) fn button(
     b.clicked()
 }
 
-pub(super) fn choose(
-    ui: &mut egui::Ui,
-    r: Rect,
-    value: &str,
-    global: bool,
-    t: Theme,
-) -> Option<&'static str> {
+fn picker(ui: &mut egui::Ui, r: Rect, title: &str, global: bool, t: Theme) -> (Response, Id) {
     let b = click(ui, r);
     let key = b.id.with("route");
     let p = ui.painter();
-    let values: &[(&'static str, &'static str)] = if global {
-        &[
-            ("mixed", "Смешанный"),
-            ("vpn", "Всё через VPN"),
-            ("direct", "Всё напрямую"),
-        ]
-    } else {
-        &[("vpn", "Через VPN"), ("direct", "Напрямую")]
-    };
-    let title = values
-        .iter()
-        .find(|(k, _)| *k == value)
-        .unwrap_or(&values[0])
-        .1;
     let radius = if global { 8 } else { 5 };
     p.rect_filled(r, radius, if global { t.gray(29, 252) } else { t.selected });
     outline(p, r, radius, if b.hovered() { t.muted } else { t.edge });
@@ -90,6 +70,157 @@ pub(super) fn choose(
     if b.clicked() {
         ui.memory_mut(|mem| mem.toggle_popup(key));
     }
+    (b, key)
+}
+
+fn check_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    description: &str,
+    on: bool,
+    enabled: bool,
+    t: Theme,
+) -> bool {
+    let r = band(ui, 46.);
+    let b = if enabled {
+        click(ui, r)
+    } else {
+        ui.interact(r, ui.id().with(name), Sense::hover())
+            .on_hover_text("Сначала включите другой способ подключения")
+    };
+    let p = ui.painter();
+    if b.hovered() && enabled {
+        p.rect_filled(r, 6, t.selected);
+    }
+    let c = r.right_center() - vec2(19., 0.);
+    let check = Rect::from_center_size(c, Vec2::splat(16.));
+    if on {
+        p.rect_filled(check, 4, t.accent);
+        p.add(Shape::line(
+            vec![c + vec2(-4., 0.), c + vec2(-1., 3.), c + vec2(4., -3.)],
+            Stroke::new(1.7, t.contrast),
+        ));
+    } else {
+        outline(p, check, 4, t.muted);
+    }
+    left(p, r.left_center() + vec2(10., -9.), name, 13.5, t.text);
+    left(
+        p,
+        r.left_center() + vec2(10., 9.),
+        description,
+        11.,
+        t.muted,
+    );
+    b.clicked()
+}
+
+// Keep the menu open across updates so the user can enable both adapters
+// and then turn either off, without introducing an invalid all-off state.
+pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -> Option<V> {
+    let (title, proxy, tun) = match s(&state["connection"]) {
+        "both" => ("Смешанный", true, true),
+        "proxy" => ("Прокси", true, false),
+        _ => ("TUN · Sing-box", false, true),
+    };
+    let (b, key) = picker(ui, r, title, true, t);
+    let mut next = None;
+    popup_below_widget(ui, key, &b, PopupCloseBehavior::CloseOnClickOutside, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        ui.set_width(r.width() - 14.);
+        if check_row(ui, "Прокси", "Системный прокси Windows", proxy, tun, t) {
+            next = Some(settings(
+                state,
+                "connection",
+                json!(if proxy { "tun" } else { "both" }),
+            ));
+        }
+        if check_row(ui, "TUN", "Sing-box", tun, proxy, t) {
+            next = Some(settings(
+                state,
+                "connection",
+                json!(if tun { "proxy" } else { "both" }),
+            ));
+        }
+        if tun {
+            let heading = band(ui, 32.);
+            left(
+                ui.painter(),
+                heading.left_center() + vec2(10., 2.),
+                "Стек TUN",
+                12.,
+                t.muted,
+            );
+            let stack = state["tunStack"].as_str().unwrap_or("auto");
+            for (id, name) in [
+                ("auto", "Авто"),
+                ("system", "Системный"),
+                ("gvisor", "gVisor"),
+                ("mixed", "Гибридный"),
+            ] {
+                let row = band(ui, 31.);
+                let active = stack == id;
+                let option = click(ui, row);
+                let p = ui.painter();
+                if option.hovered() || active {
+                    p.rect_filled(
+                        row,
+                        5,
+                        if option.hovered() {
+                            t.selected
+                        } else {
+                            t.hover
+                        },
+                    );
+                }
+                left(p, row.left_center() + vec2(10., 0.), name, 13., t.text);
+                let c = row.right_center() - vec2(19., 0.);
+                p.circle_stroke(
+                    c,
+                    7.,
+                    Stroke::new(1., if active { t.text } else { t.muted }),
+                );
+                if active {
+                    p.circle_filled(c, 4., t.text);
+                }
+                if !active && option.clicked() {
+                    next = Some(settings(state, "tunStack", json!(id)));
+                }
+            }
+        }
+        let line = band(ui, 11.);
+        ui.painter()
+            .hline(line.x_range(), line.center().y, Stroke::new(1., t.edge));
+        let local = state["localDns"] == true;
+        if check_row(
+            ui,
+            "Использовать локальный DNS",
+            "Запросы вне VPN",
+            local,
+            true,
+            t,
+        ) {
+            next = Some(settings(state, "localDns", json!(!local)));
+        }
+    });
+    next
+}
+
+fn choose(ui: &mut egui::Ui, r: Rect, value: &str, global: bool, t: Theme) -> Option<&'static str> {
+    let values: &[(&'static str, &'static str)] = if global {
+        &[
+            ("mixed", "По правилам"),
+            ("vpn", "Всё через VPN"),
+            ("direct", "Всё напрямую"),
+        ]
+    } else {
+        &[("vpn", "Через VPN"), ("direct", "Напрямую")]
+    };
+    let title = values
+        .iter()
+        .find(|(k, _)| *k == value)
+        .unwrap_or(&values[0])
+        .1;
+    let (b, key) = picker(ui, r, title, global, t);
     let mut next = None;
     popup_below_widget(ui, key, &b, PopupCloseBehavior::CloseOnClick, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -190,7 +321,7 @@ fn entry(
             .id_salt(id)
             .max_rect(r.shrink2(vec2(10., 10.))),
     );
-    let multiline = matches!(id, "add" | "https");
+    let multiline = id == "add";
     let editor = if multiline {
         TextEdit::multiline(field)
     } else {
@@ -282,123 +413,136 @@ impl Ui {
                     ui.ctx().request_repaint();
                 }
                 subhead(ui, "Маршрутизация приложений", t);
-                paragraph(ui,"Правила действуют в смешанном режиме. Папка включает все вложенные папки. У файла высший приоритет, затем у самой глубокой папки.",t.muted);
-                if state["mode"] != "mixed" {
-                    if full(ui, "Включить смешанный режим", "route", "primary", t)
-                    {
-                        send("options", settings(state, "mode", json!("mixed")));
-                    }
-                    ui.add_space(8.);
-                }
-                let row = block(ui, 56., t);
+                let policy = block(ui, 50., t);
                 left(
                     ui.painter(),
-                    row.left_center() + vec2(13., 0.),
-                    "Остальной трафик",
+                    policy.left_center() + vec2(13., 0.),
+                    "Режим",
                     14.,
                     t.text,
                 );
-                if let Some(route) = choose(
+                if let Some(mode) = choose(
                     ui,
-                    Rect::from_center_size(row.right_center() - vec2(78., 0.), vec2(130., 32.)),
-                    s(&state["defaultRoute"]),
-                    false,
+                    Rect::from_center_size(policy.right_center() - vec2(94., 0.), vec2(162., 32.)),
+                    s(&state["mode"]),
+                    true,
                     t,
                 ) {
-                    send("options", settings(state, "defaultRoute", json!(route)));
+                    send("options", settings(state, "mode", json!(mode)));
                 }
-                let buttons = band(ui, 35.);
-                let width = (buttons.width() - 16.) / 3.;
-                for (i, (cmd, text, glyph)) in [
-                    ("file", "Файл .exe", "file"),
-                    ("processes", "Из процессов", "process"),
-                    ("folder", "Папка", "folder"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if button(
-                        ui,
-                        bounds(
-                            buttons.left() + i as f32 * (width + 8.),
-                            buttons.top(),
-                            width,
-                            35.,
-                        ),
-                        text,
-                        glyph,
-                        if i == 1 { "primary" } else { "" },
-                        t,
-                    ) {
-                        self.open(cmd);
-                        self.route = if state["defaultRoute"] == "vpn" {
-                            "direct"
-                        } else {
-                            "vpn"
-                        }
-                        .to_owned();
-                        if cmd == "processes" {
-                            self.processes = V::Null;
-                            send("processes", V::Null);
-                        }
-                    }
-                }
-                ui.add_space(11.);
-                let rules = list(&state["rules"]);
-                for (i, rule) in rules.iter().enumerate() {
-                    let r = block(ui, 72., t);
-                    let path = s(&rule["path"]);
-                    let file = path
-                        .trim_end_matches('\\')
-                        .rsplit('\\')
-                        .next()
-                        .unwrap_or(path);
-                    limited(
+                if state["mode"] == "mixed" {
+                    let row = block(ui, 50., t);
+                    left(
                         ui.painter(),
-                        bounds(r.left() + 13., r.top() + 9., r.width() - 199., 28.),
-                        file,
+                        row.left_center() + vec2(13., 0.),
+                        "Остальной трафик",
                         14.,
                         t.text,
                     );
-                    let path_r = bounds(r.left() + 13., r.top() + 42., r.width() - 26., 20.);
-                    limited(ui.painter(), path_r, path, 11., t.muted);
-                    ui.interact(path_r, ui.id().with(("path", i)), Sense::hover())
-                        .on_hover_text(path);
                     if let Some(route) = choose(
                         ui,
-                        bounds(r.right() - 175., r.top() + 8., 128., 32.),
-                        s(&rule["action"]),
+                        Rect::from_center_size(row.right_center() - vec2(78., 0.), vec2(130., 32.)),
+                        s(&state["defaultRoute"]),
                         false,
                         t,
                     ) {
-                        let mut updated = rules.to_vec();
-                        updated[i]["action"] = json!(route);
-                        send("options", settings(state, "rules", V::Array(updated)));
+                        send("options", settings(state, "defaultRoute", json!(route)));
                     }
-                    if glyph_button(
-                        ui,
-                        bounds(r.right() - 40., r.top() + 8., 30., 32.),
-                        "close",
-                        "Удалить правило",
-                        t,
-                    ) {
-                        let mut updated = rules.to_vec();
-                        updated.remove(i);
-                        send("options", settings(state, "rules", V::Array(updated)));
+                    let buttons = band(ui, 35.);
+                    let width = (buttons.width() - 16.) / 3.;
+                    for (i, (cmd, text, glyph)) in [
+                        ("file", "Файл .exe", "file"),
+                        ("processes", "Из процессов", "process"),
+                        ("folder", "Папка", "folder"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if button(
+                            ui,
+                            bounds(
+                                buttons.left() + i as f32 * (width + 8.),
+                                buttons.top(),
+                                width,
+                                35.,
+                            ),
+                            text,
+                            glyph,
+                            if i == 1 { "primary" } else { "" },
+                            t,
+                        ) {
+                            self.open(cmd);
+                            self.route = if state["defaultRoute"] == "vpn" {
+                                "direct"
+                            } else {
+                                "vpn"
+                            }
+                            .to_owned();
+                            if cmd == "processes" {
+                                self.processes = V::Null;
+                                send("processes", V::Null);
+                            }
+                        }
                     }
+                    ui.add_space(11.);
+                    let rules = list(&state["rules"]);
+                    for (i, rule) in rules.iter().enumerate() {
+                        let r = block(ui, 72., t);
+                        let path = s(&rule["path"]);
+                        let file = path
+                            .trim_end_matches('\\')
+                            .rsplit('\\')
+                            .next()
+                            .unwrap_or(path);
+                        limited(
+                            ui.painter(),
+                            bounds(r.left() + 13., r.top() + 9., r.width() - 199., 28.),
+                            file,
+                            14.,
+                            t.text,
+                        );
+                        let path_r = bounds(r.left() + 13., r.top() + 42., r.width() - 26., 20.);
+                        limited(ui.painter(), path_r, path, 11., t.muted);
+                        ui.interact(path_r, ui.id().with(("path", i)), Sense::hover())
+                            .on_hover_text(path);
+                        if let Some(route) = choose(
+                            ui,
+                            bounds(r.right() - 175., r.top() + 8., 128., 32.),
+                            s(&rule["action"]),
+                            false,
+                            t,
+                        ) {
+                            let mut updated = rules.to_vec();
+                            updated[i]["action"] = json!(route);
+                            send("options", settings(state, "rules", V::Array(updated)));
+                        }
+                        if glyph_button(
+                            ui,
+                            bounds(r.right() - 40., r.top() + 8., 30., 32.),
+                            "close",
+                            "Удалить правило",
+                            t,
+                        ) {
+                            let mut updated = rules.to_vec();
+                            updated.remove(i);
+                            send("options", settings(state, "rules", V::Array(updated)));
+                        }
+                    }
+                    paragraph(ui, "Правило для файла важнее правила для папки. Для вложенных папок действует ближайшее к файлу правило.", t.muted);
+                } else {
+                    paragraph(ui, "Чтобы настроить отдельные приложения и папки, выберите «По правилам». Сохранённые правила сейчас не действуют.", t.muted);
                 }
-                paragraph(ui, "При изменении правил туннель перезапустится.", t.muted);
-                if full(ui, "Совместимость HTTPS", "servers", "", t) {
-                    self.open("https");
-                    self.editor = list(&state["httpsHosts"])
-                        .iter()
-                        .filter_map(V::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                }
+                subhead(ui, "Способ подключения", t);
+                paragraph(ui, "В меню справа можно включить прокси Windows, TUN или оба сразу. Прокси используют только совместимые приложения. TUN охватывает и остальные.", t.muted);
+                paragraph(ui, "При автозапуске прокси включается после входа в Windows. Локальный DNS отправляет запросы вне VPN.", t.muted);
+                paragraph(
+                    ui,
+                    "При изменении сетевых настроек подключение перезапустится.",
+                    t.muted,
+                );
             }
             "auto" => {
-                paragraph(ui,"Включите «Авто» рядом с тестом пинга. SimpleVPN выберет доступный сервер с наименьшей задержкой и подключится при загрузке Windows ещё до входа в систему.",t.muted);
+                paragraph(ui,"Включите «Авто» рядом с тестом пинга. SimpleVPN выберет доступный сервер с наименьшей задержкой при загрузке Windows. Прокси включится после входа в систему.",t.muted);
                 subhead(ui, "Доступные серверы", t);
                 paragraph(ui,"Автоматизация выбирает зарубежные серверы по названию и адресу узла. Россия, Казахстан, «Обход LTE» и узлы с неизвестной локацией исключены. Фактический выходной IP не проверяется.",t.muted);
                 let r = block(ui, 50., t);
@@ -463,8 +607,8 @@ impl Ui {
                 subhead(ui, "Подключение", t);
                 paragraph(ui,"Добавьте профиль через «+». Выберите сервер и нажмите кнопку питания. Включите автоматизацию для запуска вместе с ПК.",t.muted);
                 subhead(ui, "Важные ограничения", t);
-                paragraph(ui,"VPN меняет маршруты для всех пользователей компьютера. Во время перезапуска или аварийного завершения ядра трафик может идти напрямую. Постоянной блокировки сети нет.",t.muted);
-                paragraph(ui,"Проверки задержки выполняются через серверы с помощью HTTPS-запросов к www.gstatic.com. DNS использует Cloudflare. В смешанном режиме DNS приложений по умолчанию идёт через VPN.",t.muted);
+                paragraph(ui,"TUN меняет маршруты для всех пользователей компьютера. Системный прокси действует в текущей учётной записи Windows. Во время перезапуска или аварийного завершения ядра трафик может идти напрямую. Постоянной блокировки сети нет.",t.muted);
+                paragraph(ui,"Проверки задержки выполняются через серверы с помощью HTTPS-запросов к www.gstatic.com. При включённом локальном DNS запросы идут вне VPN.",t.muted);
                 paragraph(
                     ui,
                     "Крестик сворачивает окно в трей. Фоновая служба работает независимо от окна.",
@@ -496,7 +640,6 @@ impl Ui {
             "auto" => "Полная автоматизация",
             "menu" => "Серверы",
             "processes" => "Запущенные приложения",
-            "https" => "Совместимость HTTPS",
             "folder" => "Добавить папку",
             _ => "Добавить приложение",
         };
@@ -538,7 +681,7 @@ impl Ui {
                 }
                 "delete"|"auto"=>{
                     let deleting=key=="delete";
-                    paragraph(ui,if deleting{"Все серверы этой группы будут удалены."}else{"SimpleVPN выберет самый быстрый доступный сервер и будет подключаться при загрузке Windows для всего ПК. При обрыве он автоматически переключится на резервный сервер. После входа в Windows приложение запустится в трее для показа уведомлений."},t.muted);
+                    paragraph(ui,if deleting{"Все серверы этой группы будут удалены."}else{"SimpleVPN выберет быстрый сервер при загрузке Windows и переключится на резервный при обрыве. После входа в систему приложение запустится в трее для показа уведомлений и включит прокси, если он выбран."},t.muted);
                     let (cancel,yes)=if deleting{pair(ui,"Удалить","delete",t)}else{pair(ui,"Включить","primary",t)};
                     close|=cancel;
                     if yes{
@@ -564,27 +707,6 @@ impl Ui {
                                 self.message="Проверяем профиль…".into();
                                 send(cmd,json!(self.editor));
                             }else{send(cmd,V::Null);}
-                        }
-                    }
-                }
-                "https" => {
-                    paragraph(ui, "Если имя сайта видно при подключении по HTTPS, VPN-сервер сам определит его IP. Прямые подключения не изменятся.", t.muted);
-                    paragraph(ui, "Укажите до 16 точных доменных имён, по одному в строке. Чтобы отключить функцию, очистите список.", t.muted);
-                    let r = band(ui, 124.);
-                    entry(ui, r, &mut self.editor, key, "example.org", focus, t);
-                    ui.add_space(11.);
-                    paragraph(ui, "При изменении списка туннель перезапустится.", t.muted);
-                    let (cancel, yes) = pair(ui, "Сохранить", "primary", t);
-                    close |= cancel;
-                    if yes {
-                        let hosts: Vec<_> = self.editor.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
-                        let value = json!(hosts);
-                        if value == state["httpsHosts"] {
-                            close = true;
-                        } else {
-                            self.pending = true;
-                            self.message.clear();
-                            send("options", settings(state, "httpsHosts", value));
                         }
                     }
                 }

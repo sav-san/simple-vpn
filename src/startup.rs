@@ -43,13 +43,38 @@ pub fn sync(enabled: bool) -> io::Result<()> {
         return Ok(());
     }
 
+    set(enabled, false)
+}
+
+// If Windows shuts down without letting the watcher restore the LAN
+// settings, clean up on the next login even with automation disabled.
+pub fn recovery(enabled: bool) -> io::Result<()> {
+    set(enabled, true)
+}
+
+fn set(enabled: bool, once: bool) -> io::Result<()> {
     let mut command = vec![b'"' as u16];
     command.extend(std::env::current_exe()?.as_os_str().encode_wide());
-    command.extend("\" --tray\0".encode_utf16());
+    command.extend(
+        if once {
+            "\" --proxy-watch\0"
+        } else {
+            "\" --tray\0"
+        }
+        .encode_utf16(),
+    );
     let bytes = (command.len() * 2) as u32;
 
-    let path = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value = w!("SimpleVPN");
+    let path = if once {
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce")
+    } else {
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+    };
+    let value = if once {
+        w!("SimpleVPNProxyRecovery")
+    } else {
+        w!("SimpleVPN")
+    };
     let access = KEY_QUERY_VALUE | KEY_SET_VALUE;
     let mut handle = null_mut();
     unsafe {

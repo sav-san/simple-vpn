@@ -139,6 +139,7 @@ impl Diagnostics {
 
 pub struct Engine {
     process: Mutex<Option<Process>>,
+    pub(crate) proxy_port: Option<u16>,
     client: Client,
     controller: String,
     secret: String,
@@ -176,6 +177,13 @@ impl Engine {
         OsRng.try_fill_bytes(&mut bytes).map_err(|_| START_ERR)?;
         let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let config = config::build(cfg, probe_only, allowed, port, &secret)?;
+        let proxy_port = config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|inbound| inbound["tag"] == "browser-proxy")
+            .and_then(|inbound| inbound["listen_port"].as_u64())
+            .and_then(|port| u16::try_from(port).ok());
         let client = Client::builder()
             .no_proxy()
             .redirect(redirect::Policy::none())
@@ -198,6 +206,7 @@ impl Engine {
         });
         let engine = Arc::new(Self {
             process: Mutex::new(Some(process)),
+            proxy_port,
             client,
             controller: format!("http://127.0.0.1:{port}"),
             secret,
@@ -211,6 +220,13 @@ impl Engine {
                     .is_some_and(|a| a.iter().any(|id| id == allowed[0].as_str()))
                     && engine.alive()
                     && !cancelled()
+                    && proxy_port.is_none_or(|p| {
+                        std::net::TcpStream::connect_timeout(
+                            &(std::net::Ipv4Addr::LOCALHOST, p).into(),
+                            Duration::from_millis(400),
+                        )
+                        .is_ok()
+                    })
                 {
                     return Ok(engine);
                 }

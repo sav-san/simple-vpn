@@ -1,55 +1,50 @@
 //! Translate persisted settings to an isolated sing-box configuration.
 //! Windows paths are validated lexically, including on non-Windows test hosts.
 use serde_json::{json, Value as V};
-use std::collections::HashSet;
+use std::{collections::HashSet, net::TcpListener};
+
+/// OS traffic capture is independent from the per-application routing policy.
+/// Existing installations keep TUN and do not silently take over Windows proxy settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Connection<'a> {
+    pub kind: &'a str,
+    pub stack: &'a str,
+    pub local_dns: bool,
+}
+impl<'a> Connection<'a> {
+    pub fn read(cfg: &'a V) -> Result<Self, String> {
+        let kind = cfg
+            .get("connection")
+            .map_or("tun", |v| v.as_str().unwrap_or(""));
+        let stack = cfg
+            .get("tunStack")
+            .map_or("auto", |v| v.as_str().unwrap_or(""));
+        if !matches!(kind, "tun" | "proxy" | "both")
+            || !matches!(stack, "auto" | "system" | "gvisor" | "mixed")
+        {
+            return Err("Неизвестный режим подключения или стек TUN.".into());
+        }
+        let local_dns = cfg
+            .get("localDns")
+            .map_or(Some(false), V::as_bool)
+            .ok_or("Проверьте настройку DNS.")?;
+        Ok(Self {
+            kind,
+            stack,
+            local_dns,
+        })
+    }
+    pub fn tun(&self) -> bool {
+        self.kind != "proxy"
+    }
+    pub fn proxy(&self) -> bool {
+        self.kind != "tun"
+    }
+}
 
 const PATH_ERROR: &str = "Укажите полный путь Windows без масок и относительных переходов.";
 const RULE_ERROR: &str = "Проверьте тип правила, путь и направление трафика.";
 const ROUTES: &[&str] = &["vpn", "direct"];
-const DEFAULT_HTTPS_HOSTS: &[&str] = &["online-edu.mirea.ru", "go.microsoft.com"];
-const HOST_ERROR: &str = "Укажите точные имена сайтов без https://, пути, порта и масок.";
-
-/// Missing in older profiles. An explicit empty list turns off TLS inspection.
-pub(crate) fn https_hosts(cfg: &V) -> Result<Vec<String>, String> {
-    let Some(value) = cfg.get("httpsHosts") else {
-        return Ok(DEFAULT_HTTPS_HOSTS.iter().map(|s| s.to_string()).collect());
-    };
-    let raw = value.as_array().ok_or(HOST_ERROR)?;
-    if raw.len() > 16 {
-        return Err("Можно указать до 16 сайтов.".into());
-    }
-    let mut hosts = Vec::new();
-    for entry in raw {
-        let name = entry.as_str().ok_or(HOST_ERROR)?.trim();
-        let name = name.strip_suffix('.').unwrap_or(name);
-        if name.len() > 1024 || name.contains('%') {
-            return Err(HOST_ERROR.into());
-        }
-        let Ok(url::Host::Domain(host)) = url::Host::parse(name) else {
-            return Err(HOST_ERROR.into());
-        };
-        if host.len() > 253
-            || !host.contains('.')
-            || host.ends_with(".localhost")
-            || host.ends_with(".local")
-            || host.split('.').any(|label| {
-                label.is_empty()
-                    || label.len() > 63
-                    || label.starts_with('-')
-                    || label.ends_with('-')
-                    || !label
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            })
-        {
-            return Err(HOST_ERROR.into());
-        }
-        if !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    Ok(hosts)
-}
 const ENV_DIRS: &[&str] = &[
     "LOCALAPPDATA",
     "APPDATA",
@@ -176,33 +171,6 @@ fn process_rule(r: &V) -> V {
     json!({"process_path_regex":[pattern],"action":"route","outbound":tag(r["action"].as_str().unwrap())})
 }
 
-/// TUN gets an IP, while an HTTP CONNECT proxy normally gets a host name.
-/// Only inspect the TLS ClientHello on the VPN branch of the ordered policy.
-/// Keep the process matcher on the terminal routes as well, so an earlier
-/// direct rule always wins and no other app inherits a VPN override.
-fn https_rules(rules: &mut Vec<V>, process: Option<&V>, hosts: &[String]) {
-    if hosts.is_empty() {
-        return;
-    }
-    let mut scope = json!({"network":"tcp","port":443});
-    if let Some(rule) = process {
-        scope["process_path_regex"] = rule["process_path_regex"].clone();
-    }
-    rules.push(json!({
-        "type":"logical", "mode":"and", "rules":[scope, {"ip_is_private":true,"invert":true}],
-        "action":"sniff", "sniffer":"tls", "timeout":"300ms"
-    }));
-    for host in hosts {
-        let mut route = scope.clone();
-        route["protocol"] = json!("tls");
-        route["domain"] = json!(host);
-        route["action"] = json!("route");
-        route["outbound"] = json!("VPN");
-        route["override_address"] = json!(host);
-        rules.push(route);
-    }
-}
-
 pub(crate) fn servers(cfg: &V) -> impl Iterator<Item = &V> {
     cfg["groups"]
         .as_array()
@@ -220,10 +188,10 @@ pub(crate) fn build(
     port: u16,
     secret: &str,
 ) -> Result<V, String> {
+    let capture = Connection::read(cfg)?;
     let mode = cfg["mode"].as_str().unwrap_or("mixed");
     let fallback = cfg["defaultRoute"].as_str().unwrap_or("vpn");
     let mixed = mode == "mixed";
-    let final_route = tag(if mixed { fallback } else { mode });
     if (!mixed && !ROUTES.contains(&mode)) || !ROUTES.contains(&fallback) {
         return Err("Неизвестный режим подключения.".into());
     }
@@ -265,36 +233,58 @@ pub(crate) fn build(
         "servers":[{"type":"https","server":"1.1.1.1","tls":{"server_name":"cloudflare-dns.com"},"tag":"bootstrap"}],
         "final":"bootstrap","strategy":"prefer_ipv4","independent_cache":true
     });
+    if capture.local_dns {
+        dns["servers"][0] = json!({"type":"local","tag":"bootstrap"});
+    }
     let mut inbounds = Vec::new();
     let mut rules = Vec::new();
     if !probe_only {
-        if mode != "direct" {
+        if mode != "direct" && !capture.local_dns {
             let mut protected = dns["servers"][0].clone();
             protected["tag"] = json!("protected");
             protected["detour"] = json!("VPN");
             dns["servers"].as_array_mut().unwrap().push(protected);
             dns["final"] = json!("protected");
         }
-        inbounds.push(json!({"type":"tun","interface_name":"SimpleVPN","address":["172.29.254.1/30","fdac:76cb:a235::1/126"],"mtu":1400,"auto_route":true,"strict_route":true}));
-        rules.push(json!({"port":53,"action":"hijack-dns"}));
-        let hosts = https_hosts(cfg)?;
-        if mixed && !cfg["rules"].is_null() {
-            for entry in sorted_rules(&cfg["rules"])?.as_array().unwrap() {
-                let rule = process_rule(entry);
-                if rule["outbound"] == "VPN" {
-                    https_rules(&mut rules, Some(&rule), &hosts);
-                }
-                rules.push(rule);
+        if capture.tun() {
+            let mut tun = json!({"type":"tun","tag":"adapter","interface_name":"SimpleVPN","address":["172.29.254.1/30","fdac:76cb:a235::1/126"],"mtu":1400,"auto_route":true,"strict_route":true});
+            if capture.stack != "auto" {
+                tun["stack"] = json!(capture.stack);
+            }
+            inbounds.push(tun);
+            rules.push(json!({"inbound":"adapter","port":53,"action":"hijack-dns"}));
+        }
+        if capture.proxy() {
+            // The core runs as SYSTEM. Only the interactive user's companion
+            // may change WinINET, after this listener has started successfully.
+            let listener = TcpListener::bind(("127.0.0.1", 0))
+                .map_err(|_| "Не удалось выделить порт для прокси.")?;
+            let proxy_port = listener
+                .local_addr()
+                .map_err(|_| "Не удалось получить порт прокси.")?
+                .port();
+            if proxy_port == port {
+                return Err("Конфликт локальных портов.".into());
+            }
+            inbounds.push(json!({"type":"http","tag":"browser-proxy","listen":"127.0.0.1","listen_port":proxy_port,"set_system_proxy":false}));
+            if capture.local_dns {
+                rules.push(json!({"inbound":"browser-proxy","action":"resolve","server":"bootstrap","strategy":"prefer_ipv4"}));
             }
         }
-        if final_route == "VPN" {
-            https_rules(&mut rules, None, &hosts);
+        if mixed && !cfg["rules"].is_null() {
+            rules.extend(
+                sorted_rules(&cfg["rules"])?
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(process_rule),
+            );
         }
     }
     let controller = format!("127.0.0.1:{port}");
     Ok(json!({
         "log":{"level":"warn"},"dns":dns,"inbounds":inbounds,"outbounds":outbounds,
-        "route":{"auto_detect_interface":!probe_only,"default_domain_resolver":"bootstrap","find_process":mixed&&!probe_only,"rules":rules,"final":final_route},
+        "route":{"auto_detect_interface":!probe_only && capture.tun(),"default_domain_resolver":"bootstrap","find_process":mixed&&!probe_only,"rules":rules,"final":tag(if mixed {fallback}else{mode})},
         "experimental":{"clash_api":{"external_controller":controller,"secret":secret,"access_control_allow_origin":[format!("http://{controller}")]}}
     }))
 }
@@ -357,47 +347,6 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn https_list_accepts_exact_hosts_and_can_be_cleared() {
-        assert_eq!(
-            https_hosts(&json!({"httpsHosts":["Portal.Example.", "portal.example", "пример.рф"]}))
-                .unwrap(),
-            ["portal.example", "xn--e1afmkfd.xn--p1ai"]
-        );
-        for invalid in [
-            "*.example.org",
-            "localhost",
-            "portal.local",
-            "portal.localhost",
-            "http://example.org",
-            "user@example.org",
-            "example.org:443",
-            "example.org/path",
-            "a..example",
-            "-bad.org",
-            "bad-.org",
-            "192.168.10.1",
-            "127.1",
-            "[::1]",
-            "%61.com",
-            "",
-        ] {
-            assert!(
-                https_hosts(&json!({"httpsHosts":[invalid]})).is_err(),
-                "{invalid}"
-            );
-        }
-        assert!(https_hosts(&json!({"httpsHosts":vec!["site.example";17]})).is_err());
-        assert!(https_hosts(&json!({"httpsHosts":null})).is_err());
-        let cfg =
-            json!({"groups":[{"servers":[{"id":"a","outbound":{"type":"http"}}]}],"httpsHosts":[]});
-        let config = build(&cfg, false, &["a".into()], 8000, "test").unwrap();
-        assert_eq!(
-            config["route"]["rules"],
-            json!([{"port":53,"action":"hijack-dns"}])
-        );
-    }
-
-    #[test]
     fn selector_is_restricted_and_standalone_probes_never_route() {
         for mode in ["mixed", "direct", "vpn"] {
             let cfg = json!({"groups":[{"servers":[{"id":"a","outbound":{"type":"http"}},{"id":"b","outbound":{"type":"http"}}]}],"mode":mode,"defaultRoute":"direct","rules":[rule("folder","C:/Apps","vpn")]});
@@ -406,22 +355,8 @@ mod tests {
                 assert_eq!(c["outbounds"][0]["outbounds"], json!(["WAIT", "b"]));
                 assert_eq!(c["outbounds"][0]["default"], "WAIT");
                 assert_eq!(c["inbounds"].as_array().unwrap().is_empty(), probe);
-                let rules = c["route"]["rules"].as_array().unwrap();
-                let enabled = !probe && mode != "direct";
                 assert_eq!(
-                    rules.iter().filter(|r| r["action"] == "sniff").count(),
-                    usize::from(enabled)
-                );
-                let names: Vec<_> = rules
-                    .iter()
-                    .filter_map(|r| r["override_address"].as_str())
-                    .collect();
-                assert_eq!(names, if enabled { DEFAULT_HTTPS_HOSTS } else { &[] });
-                assert_eq!(
-                    rules
-                        .iter()
-                        .filter(|r| r["action"] != "sniff" && r["override_address"].is_null())
-                        .count(),
+                    c["route"]["rules"].as_array().unwrap().len(),
                     if probe {
                         0
                     } else if mode == "mixed" {
@@ -447,6 +382,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "config/modes_test.rs"]
+mod modes_test;
 #[cfg(all(test, not(windows)))]
-#[path = "config/https_test.rs"]
-mod https_test;
+#[path = "config/proxy_test.rs"]
+mod proxy_test;

@@ -18,9 +18,13 @@ mod popup;
 #[cfg(all(test, not(windows)))]
 mod preview;
 mod profiles;
+#[cfg(windows)]
+mod proxy_watch;
 mod service;
 #[cfg(windows)]
 mod startup;
+#[cfg(any(test, windows))]
+mod sysproxy;
 mod traffic;
 mod ui;
 #[cfg(windows)]

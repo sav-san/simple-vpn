@@ -48,7 +48,11 @@ fn selected(state: &V) -> &str {
         .unwrap_or_else(|| s(&state["selectedId"]))
 }
 fn settings(v: &V, key: &str, value: V) -> V {
-    let mut options = json!({"auto":v["auto"],"mode":v["mode"],"defaultRoute":v["defaultRoute"],"rules":v["rules"]});
+    let mut options = json!({
+        "auto": v["auto"], "mode": v["mode"], "defaultRoute": v["defaultRoute"],
+        "rules": v["rules"], "connection": v["connection"].as_str().unwrap_or("tun"),
+        "tunStack": v["tunStack"].as_str().unwrap_or("auto"), "localDns": v["localDns"] == true
+    });
     options[key] = value;
     options
 }
@@ -820,6 +824,7 @@ impl Ui {
                                 && state["phase"] == "online"
                                 && state["mode"] != "direct"
                                 && s(&state["disconnected"]).is_empty()
+                                && s(&state["proxyError"]).is_empty()
                             {
                                 t.green
                             } else {

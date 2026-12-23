@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>SimpleVPN</title>
+  <defs>
+    <linearGradient id="mint" x1="0.14" y1="0" x2="0.77" y2="1">
+      <stop stop-color="#b5ffdf"/>
+      <stop offset=".48" stop-color="#6af0bc"/>
+      <stop offset="1" stop-color="#18b99c"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2=".3" y2="1">
+      <stop stop-color="#eafff5"/>
+      <stop offset="1" stop-color="#0b947e"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#183f38"/>
+      <stop offset="1" stop-color="#071b1c"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#mint)" stroke="url(#edge)" stroke-width="3"
+        d="M128 5C70 5 45 5 25 25S5 70 5 128s0 83 20 103 45 20 103 20 83 0 103-20 20-45 20-103 0-83-20-103S186 5 128 5Z"/>
+  <path fill="url(#wing)" d="M41 69Q40 60 49 64L108 90Q115 93 118 101L132 134 114 169 89 116 49 99Q44 97 44 91Z"/>
+  <path fill="#061a1a" d="M207 64Q216 60 215 69L212 91Q212 97 207 99L169 115 131 194Q128 201 122 197C92 179 69 155 56 119L88 133Q97 151 114 165L147 97Q149 92 155 89Z"/>
+</svg>

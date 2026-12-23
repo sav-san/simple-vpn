@@ -107,10 +107,11 @@ impl Session {
             if state.events.len() >= 4 {
                 state.events.pop_front();
             }
+            let connected = state.phase == Phase::Online;
             state.events.push_back((
                 Instant::now(),
                 json!({
-                    "id":Uuid::new_v4().to_string(), "title":title, "detail":detail
+                    "id":Uuid::new_v4().to_string(), "title":title, "detail":detail, "connected":connected
                 }),
             ));
             self.inbox.ready.notify_all();
@@ -163,7 +164,26 @@ pub fn listen() {
     loop {
         match crate::channel::request(&endpoint, "notices", ack.clone()) {
             Ok(event) if event.is_null() => {}
-            Ok(event) => {
+            Ok(mut event) => {
+                // The service can select an exit before the interactive
+                // worker has applied and verified the Windows proxy.
+                if event["connected"] == true {
+                    match crate::channel::request(&endpoint, "state", V::Null) {
+                        Ok(v) if v["proxyPending"] != true => {
+                            if let Some(message) = v["proxyError"].as_str() {
+                                event["title"] = json!("⚠️ Ошибка прокси");
+                                event["detail"] = json!(message);
+                            } else if v["activeId"].is_null() || v["phase"] == "offline" {
+                                ack = event["id"].clone();
+                                continue;
+                            }
+                        }
+                        _ => {
+                            std::thread::sleep(Duration::from_millis(400));
+                            continue;
+                        }
+                    }
+                }
                 if let (Some(id), Some(title), Some(detail)) = (
                     event["id"].as_str(),
                     event["title"].as_str(),
@@ -192,6 +212,7 @@ mod tests {
         assert_eq!(inbox.next(&V::Null, Duration::ZERO), V::Null);
         s.failed();
         let event = inbox.next(&V::Null, Duration::ZERO);
+        assert_eq!(event["connected"], false);
         assert!(event["title"].as_str().unwrap().contains("потеряно"));
         let next = start();
         next.failed();
@@ -199,6 +220,7 @@ mod tests {
         next.connected("n", 35);
         assert_eq!(event, inbox.next(&V::Null, Duration::ZERO));
         let recovery = inbox.next(&event["id"], Duration::ZERO);
+        assert_eq!(recovery["connected"], true);
         assert!(recovery["title"]
             .as_str()
             .unwrap()

@@ -79,7 +79,7 @@ pub fn request(file: &Path, cmd: &str, data: V) -> R<V> {
         TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(2))
             .map_err(|_| ERROR)?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(
-        if matches!(cmd, "state" | "analytics" | "show") {
+        if matches!(cmd, "state" | "analytics" | "show" | "proxy") {
             3
         } else {
             60

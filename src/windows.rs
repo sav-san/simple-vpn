@@ -36,10 +36,23 @@ pub fn dispatch() -> Result<()> {
         .as_deref()
     {
         Some("--service") => service_dispatcher::start(NAME, ffi_main)?,
+        Some("--proxy-watch") => crate::proxy_watch::run()?,
         Some("--install-service") => install()?,
         Some("--prepare-upgrade") => prepare_upgrade()?,
         Some("--remove-service") => remove()?,
         Some("--uninstall") => {
+            if crate::sysproxy::has_backup() {
+                // Give the non-elevated owner a chance to restore WinINet.
+                // Keep the installed recovery program in place on failure.
+                let _ = channel::request(&endpoint(), "stop", Value::Null);
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while crate::sysproxy::has_backup() {
+                    if Instant::now() >= deadline {
+                        std::process::exit(2);
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
             remove()?;
             stop_owned(false)?
         }
@@ -234,6 +247,14 @@ fn remove() -> Result<()> {
     // SCM can report Stopped while the executable and its job are still
     // being torn down. Keep a handle to wait for the real process exit.
     let state = service.query_status()?;
+    let proxy = crate::proxy_watch::worker_pid().and_then(|pid| {
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if h.is_null() {
+            None
+        } else {
+            Some(Handle(h))
+        }
+    });
     let process = state.process_id.and_then(|pid| {
         let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         if raw.is_null() {
@@ -258,6 +279,13 @@ fn remove() -> Result<()> {
     if let Some(process) = process {
         if unsafe { WaitForSingleObject(process.0, 5000) } != WAIT_OBJECT_0 {
             return Err("Service exit timeout".into());
+        }
+    }
+    // Let the interactive worker see the service disappear and put the
+    // previous proxy back before the installer replaces this executable.
+    if let Some(worker) = proxy {
+        if unsafe { WaitForSingleObject(worker.0, 14000) } != WAIT_OBJECT_0 {
+            return Err("Proxy restoration timeout".into());
         }
     }
     service.delete()?;
@@ -367,10 +395,12 @@ fn prepare_upgrade() -> Result<()> {
         agent().with_file_name("SimpleVPN.exe"),
         agent().with_file_name("VPN Tester.exe"),
     ];
+    let worker = crate::proxy_watch::worker_pid();
     let mut busy = false;
     enumerate(
         |pid, path, _| {
             if pid != std::process::id()
+                && Some(pid) != worker
                 && paths
                     .iter()
                     .any(|allowed| allowed.as_os_str().eq_ignore_ascii_case(path.as_os_str()))

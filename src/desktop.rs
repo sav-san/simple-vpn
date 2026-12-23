@@ -120,7 +120,14 @@ struct Window {
     tx: Sender<Event>,
 }
 impl Window {
-    fn event(&self, cmd: &str, v: V) {
+    fn event(&self, cmd: &str, mut v: V) {
+        if v["wanted"] == true
+            && matches!(v["connection"].as_str(), Some("both" | "proxy"))
+            && v["proxyWorker"] != true
+            && crate::proxy_watch::ensure().is_err()
+        {
+            v["proxyError"] = json!("Не удалось запустить настройку прокси Windows.");
+        }
         let startup_error = matches!(cmd, "state" | "options")
             && v["auto"]
                 .as_bool()
@@ -274,6 +281,9 @@ fn tray_enabled() -> bool {
 }
 
 pub fn run() -> Result<()> {
+    if crate::sysproxy::has_backup() {
+        let _ = crate::proxy_watch::ensure();
+    }
     let tray_only = std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--tray");
@@ -405,6 +415,15 @@ pub fn run() -> Result<()> {
                                 poll.event("analytics", v)
                             }
                             last = crate::now()
+                        }
+                    } else {
+                        // Keep the proxy working in the tray, including on
+                        // automatic login before the first window is shown.
+                        wait = 1800;
+                        if let Ok(status) = action("proxy", V::Null) {
+                            if status["wanted"] == true && status["worker"].is_null() {
+                                let _ = crate::proxy_watch::ensure();
+                            }
                         }
                     }
                     thread::sleep(Duration::from_millis(wait))

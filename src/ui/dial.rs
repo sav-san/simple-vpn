@@ -139,22 +139,30 @@ impl Ui {
         background(&p, r, t);
         let compact = r.height() <= 570.;
         let top = r.top() + if compact { 16. } else { 22. };
-        let width = (r.width() * 0.72).min(232.);
+        let width = (r.width() * 0.72).min(264.);
         let picker = bounds(r.right() - 22. - width, top, width, 36.);
-        if let Some(value) = forms::choose(ui, picker, s(&state["mode"]), true, t) {
-            send("options", settings(state, "mode", json!(value)));
-        }
         let disconnected = s(&state["disconnected"]);
+        if let Some(options) = forms::connection_menu(ui, picker, state, t) {
+            if !self.pending && disconnected.is_empty() {
+                self.pending = true;
+                send("options", options);
+            }
+        }
+        let proxy_error = s(&state["proxyError"]);
         let active = state["wanted"] == true
+            && state["proxyPending"] != true
             && state["activeId"].is_string()
             && !matches!(s(&state["phase"]), "offline" | "stopped")
             && disconnected.is_empty();
         let direct = state["mode"] == "direct";
-        let online = active && !direct;
-        let offline = state["phase"] == "offline" || !disconnected.is_empty();
+        let online = active && !direct && proxy_error.is_empty();
+        let offline =
+            state["phase"] == "offline" || !disconnected.is_empty() || !proxy_error.is_empty();
         let wanted = state["wanted"] == true;
         let status = if !disconnected.is_empty() {
             "Нет связи"
+        } else if !proxy_error.is_empty() {
+            "Ошибка прокси"
         } else if offline {
             "Нет соединения"
         } else if active && direct {
@@ -364,6 +372,8 @@ impl Ui {
         );
         let note = if !disconnected.is_empty() {
             disconnected
+        } else if !proxy_error.is_empty() {
+            proxy_error
         } else if offline {
             s(&state["reason"])
         } else if direct {
@@ -383,7 +393,17 @@ impl Ui {
         };
         let flagpos = pos2(center.x, r.bottom() - if compact { 54. } else { 83. });
         if !note.is_empty() {
-            let g = p.layout(note.into(), FontId::proportional(12.), t.muted, 320.);
+            let note_color = if proxy_error.is_empty() {
+                t.muted
+            } else {
+                t.danger
+            };
+            let g = p.layout(
+                note.into(),
+                FontId::proportional(12.),
+                note_color,
+                (r.width() - 42.).min(370.),
+            );
             p.with_clip_rect(Rect::from_min_max(
                 pos2(r.left(), ping_rect.bottom()),
                 pos2(r.right(), flagpos.y - 21.),
@@ -391,7 +411,7 @@ impl Ui {
             .galley(
                 pos2(center.x - g.size().x / 2., ping_rect.bottom() + 12.),
                 g,
-                t.muted,
+                note_color,
             );
         }
         flag(

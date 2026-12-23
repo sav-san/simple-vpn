@@ -2,7 +2,7 @@
 //! but the UI can always poll a snapshot while a probe or import is running.
 use crate::{
     channel,
-    config::{https_hosts, servers, sorted_rules},
+    config::{servers, sorted_rules, Connection},
     eligibility::eligible,
     engine::Engine,
     monitor::Monitor,
@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 type R<T> = Result<T, String>;
@@ -73,7 +73,9 @@ fn public(cfg: &V) -> V {
         .collect();
     json!({
         "groups": groups, "rules": cfg["rules"], "defaultRoute": cfg["defaultRoute"],
-        "httpsHosts": https_hosts(cfg).unwrap_or_default(),
+        "connection":cfg.get("connection").and_then(V::as_str).unwrap_or("tun"),
+        "tunStack":cfg.get("tunStack").and_then(V::as_str).unwrap_or("auto"),
+        "localDns":cfg["localDns"]==true,
         "auto": cfg["auto"], "mode": cfg["mode"], "selectedId": cfg["selectedId"]
     })
 }
@@ -154,8 +156,57 @@ struct Inner {
     no_nodes: bool,
     inbox: Arc<Inbox>,
     notices: Option<Session>,
+    proxy_report: Option<ProxyReport>,
+}
+
+// Only an interactive Windows process can actually set the user's proxy.
+// The service never treats an open local listener as proof of that setting.
+#[derive(Debug)]
+struct ProxyReport {
+    pid: u32,
+    finished: bool,
+    port: Option<u16>,
+    error: Option<String>,
+    updated: Instant,
+}
+impl ProxyReport {
+    fn read(data: &V) -> Option<Self> {
+        let pid = u32::try_from(data["pid"].as_u64()?)
+            .ok()
+            .filter(|p| *p != 0)?;
+        let port = data["port"].as_u64().and_then(|v| u16::try_from(v).ok());
+        let error = data["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect());
+        Some(Self {
+            pid,
+            finished: data["finished"] == true,
+            port,
+            error,
+            updated: Instant::now(),
+        })
+    }
 }
 impl Inner {
+    fn proxy_wanted(&self) -> bool {
+        self.wanted && matches!(text(&self.cfg["connection"]), "proxy" | "both")
+    }
+    fn proxy_port(&self) -> Option<u16> {
+        self.live.as_ref().and_then(|l| l.engine.proxy_port)
+    }
+    fn proxy_report(&self) -> Option<&ProxyReport> {
+        self.proxy_report
+            .as_ref()
+            .filter(|r| r.updated.elapsed() < Duration::from_secs(5))
+    }
+    fn proxy(&mut self, data: &V) -> V {
+        if let Some(report) = ProxyReport::read(data) {
+            self.proxy_report = Some(report);
+        }
+        let worker = self.proxy_report().filter(|r| !r.finished).map(|r| r.pid);
+        json!({"wanted":self.proxy_wanted(),"port":self.proxy_port(),"worker":worker})
+    }
     fn log(&mut self, s: &str) {
         self.logs.insert(0, json!({"time":now(),"text":s}));
         self.logs.truncate(100)
@@ -205,6 +256,14 @@ impl Inner {
             v["test"]["done"] = t.snapshot()["check"]["done"].clone();
         }
         v["wanted"] = json!(self.wanted);
+        let worker = self.proxy_report();
+        let port = self.proxy_port();
+        let applied = worker.filter(|r| r.port == port);
+        v["proxyWorker"] = json!(worker.is_some_and(|r| !r.finished));
+        v["proxyPending"] = json!(port.is_some() && applied.is_none());
+        if let Some(error) = applied.and_then(|r| r.error.as_ref()) {
+            v["proxyError"] = json!(error);
+        }
         v["logs"] = json!(self.logs);
         if v["auto"] == true && v["activeId"].is_null() {
             v["selectedId"] = V::Null
@@ -231,7 +290,7 @@ pub struct Service {
 impl Service {
     pub fn load(root: PathBuf) -> R<Arc<Self>> {
         let file = root.join("private/settings.json");
-        let cfg = match fs::read(&file) {
+        let mut cfg = match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice::<V>(&bytes)
                 .map_err(|_| "Повреждены настройки. Файл сохранён без изменений.")?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(),
@@ -239,6 +298,11 @@ impl Service {
         };
         if !cfg["groups"].is_array() || !cfg["rules"].is_array() || !cfg["auto"].is_boolean() {
             return Err("Неизвестный формат настроек.".into());
+        }
+        Connection::read(&cfg)?;
+        // Drop the abandoned 0.2.2 site list on the next settings write.
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.remove("httpsHosts");
         }
         let mut i = Inner {
             visible: public(&cfg),
@@ -260,6 +324,7 @@ impl Service {
             no_nodes: false,
             inbox: Arc::default(),
             notices: None,
+            proxy_report: None,
         };
         i.halt();
         i.log("Фоновая служба запущена");
@@ -450,6 +515,9 @@ impl Service {
         Ok(())
     }
     pub fn command(self: &Arc<Self>, cmd: &str, data: V) -> R<V> {
+        if cmd == "proxy" {
+            return Ok(self.inner.lock().unwrap().proxy(&data));
+        }
         if cmd == "notices" {
             // Never hold the service lock while waiting for the next event.
             let inbox = self.inner.lock().unwrap().inbox.clone();
@@ -522,10 +590,13 @@ impl Service {
                 for key in ["mode", "auto", "defaultRoute"] {
                     cfg[key] = data[key].clone()
                 }
-                cfg["rules"] = sorted_rules(&data["rules"])?;
-                if data.get("httpsHosts").is_some() {
-                    cfg["httpsHosts"] = json!(https_hosts(&data)?);
+                for key in ["connection", "tunStack", "localDns"] {
+                    if let Some(value) = data.get(key) {
+                        cfg[key] = value.clone();
+                    }
                 }
+                Connection::read(&cfg)?;
+                cfg["rules"] = sorted_rules(&data["rules"])?;
                 if cfg["auto"] == false && active.is_string() {
                     cfg["selectedId"] = active
                 }
@@ -785,12 +856,17 @@ mod tests {
         fs::create_dir_all(dir.join("private")).unwrap();
         let file = dir.join("private/settings.json");
         let mut old = empty();
+        old["httpsHosts"] = json!(["retired.example"]);
         old["rules"] = json!([{"kind":"folder","path":"C:\\Apps","action":"direct"}]);
         old["groups"] = json!([{"title":"Test","id":"one","url":"https://provider.invalid/key","servers":[{"name":"Germany","id":"node","outbound":{"type":"trojan","password":"hidden","server":"node.invalid","server_port":443}}]}]);
         old["selectedId"] = json!("node");
         channel::atomic(&file, &old).unwrap();
         let svc = Service::load(dir.clone()).unwrap();
         let v = svc.command("state", V::Null).unwrap();
+        assert!(v.get("httpsHosts").is_none());
+        assert_eq!(v["connection"], "tun");
+        assert_eq!(v["localDns"], false);
+        assert_eq!(v["tunStack"], "auto");
         for key in ["rules", "selectedId", "mode", "auto", "defaultRoute"] {
             assert_eq!(old[key], v[key])
         }
@@ -803,6 +879,10 @@ mod tests {
             old
         );
         svc.command("delete", json!("one")).unwrap();
+        assert!(serde_json::from_slice::<V>(&fs::read(&file).unwrap())
+            .unwrap()
+            .get("httpsHosts")
+            .is_none());
         assert!(list(
             &Service::load(dir.clone())
                 .unwrap()
@@ -840,22 +920,15 @@ mod tests {
             .unwrap();
         assert_eq!(state["phase"], "stopped");
         assert_eq!(state["selectedId"], state["groups"][0]["servers"][0]["id"]);
-        assert_eq!(
-            state["httpsHosts"],
-            json!(["online-edu.mirea.ru", "go.microsoft.com"])
-        );
         let rules = json!([{"kind":"folder","path":"C:/Apps","action":"direct"}]);
-        let mut options = json!({"mode":"mixed","auto":false,"defaultRoute":"vpn","rules":rules,"httpsHosts":["https://bad.example/private"]});
-        assert!(svc.command("options", options.clone()).is_err());
-        assert_eq!(
-            svc.command("state", V::Null).unwrap()["httpsHosts"],
-            state["httpsHosts"]
-        );
-        options["httpsHosts"] = json!(["Portal.example.", "portal.example"]);
-        let changed = svc.command("options", options.clone()).unwrap();
-        assert_eq!(changed["httpsHosts"], json!(["portal.example"]));
-        options["httpsHosts"] = json!([]);
-        svc.command("options", options).unwrap();
+        let mut options = json!({"mode":"mixed","auto":false,"defaultRoute":"vpn","rules":rules,
+            "connection":"both","tunStack":"gvisor","localDns":true});
+        let saved = svc.command("options", options.clone()).unwrap();
+        assert_eq!(saved["connection"], "both");
+        assert_eq!(saved["tunStack"], "gvisor");
+        assert_eq!(saved["localDns"], true);
+        options["connection"] = json!("unsupported");
+        assert!(svc.command("options", options).is_err());
         let state = svc
             .command(
                 "options",
@@ -863,17 +936,74 @@ mod tests {
             )
             .unwrap();
         assert!(svc.command("import", json!("invalid")).is_err());
-        assert_eq!(state["httpsHosts"], json!([]));
         let after = Service::load(root.clone())
             .unwrap()
             .command("state", V::Null)
             .unwrap();
-        for key in ["groups", "rules", "selectedId", "httpsHosts"] {
+        assert_eq!(after["connection"], "both");
+        for key in [
+            "groups",
+            "rules",
+            "selectedId",
+            "connection",
+            "tunStack",
+            "localDns",
+        ] {
             assert_eq!(state[key], after[key])
         }
         assert!(!after.to_string().contains("fake"));
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn proxy_readiness_tracks_live_core_and_current_port_only() {
+        let Some(binary) = std::env::var_os("SING_BOX") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("private")).unwrap();
+        let mut cfg = empty();
+        cfg["connection"] = json!("proxy");
+        cfg["groups"] = json!([{"servers":[{"id":"test","outbound":{"type":"http","server":"127.0.0.1","server_port":1}}]}]);
+        channel::atomic(&root.join("private/settings.json"), &cfg).unwrap();
+        let svc = Service::load(root.clone()).unwrap();
+        let server_ids = vec!["test".to_owned()];
+        let engine = Engine::start(
+            std::path::Path::new(&binary),
+            &cfg,
+            false,
+            &server_ids,
+            || false,
+        )
+        .unwrap();
+        let port = engine.proxy_port.unwrap();
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        {
+            let mut i = svc.inner.lock().unwrap();
+            i.wanted = true;
+            i.live = Some(Live {
+                monitor: Monitor::new(engine.clone(), server_ids, false, None),
+                engine,
+            });
+        }
+        let poll = |data| svc.command("proxy", data).unwrap();
+        let state = || svc.command("state", V::Null).unwrap();
+        assert_eq!(poll(V::Null)["port"], port);
+        assert_eq!(state()["proxyPending"], true);
+        poll(json!({"pid":42,"port":1111}));
+        assert_eq!(state()["proxyPending"], true);
+        poll(json!({"pid":42,"port":port,"error":"test"}));
+        assert_eq!(state()["proxyError"], "test");
+        poll(json!({"pid":42,"port":port}));
+        assert!(state()["proxyError"].is_null());
+        assert_eq!(state()["proxyPending"], false);
+        svc.command("stop", V::Null).unwrap();
+        assert!(poll(V::Null)["port"].is_null());
+        assert!(poll(json!({"pid":42,"finished":true}))["worker"].is_null());
+        assert_eq!(state()["proxyWorker"], false);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn import_retains_ids() {
         let s = "trojan://fake@proxy.example:443#Latvia";

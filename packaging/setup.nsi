@@ -3,7 +3,7 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.2.2"
+!define VERSION "0.2.3"
 ; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
 Var PreviousExe
@@ -57,6 +57,7 @@ Function .onInit
     IfFileExists "$INSTDIR\${APP}.exe" unknown
   ${ElseIf} $PriorVersion == "0.2.0"
   ${OrIf} $PriorVersion == "0.2.1"
+  ${OrIf} $PriorVersion == "0.2.2"
   ${OrIf} $PriorVersion == "${VERSION}"
     ; Native upgrades and repairs both replace the existing Windows service.
     StrCpy $NativeUpgrade "yes"
@@ -317,6 +318,10 @@ Section "Uninstall"
     Abort
   ${EndIf}
   !insertmacro Run "SimpleVPN.exe" "--uninstall"
+  ${If} $0 == 2
+    MessageBox MB_ICONSTOP "Не удалось восстановить настройки прокси Windows. Откройте SimpleVPN без прав администратора, отключите VPN и повторите удаление."
+    Abort
+  ${EndIf}
   ${If} $0 != 0
     MessageBox MB_ICONSTOP "Не удалось остановить службу SimpleVPNNetwork."
     Abort
@@ -326,6 +331,10 @@ Section "Uninstall"
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
   ${If} $0 S== '"$INSTDIR\${APP}.exe" --tray'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
+  ${EndIf}
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "SimpleVPNProxyRecovery"
+  ${If} $0 S== '"$INSTDIR\${APP}.exe" --proxy-watch'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "SimpleVPNProxyRecovery"
   ${EndIf}
   !insertmacro RemoveScheme simplevpn
   !insertmacro RemoveScheme vpntester
