@@ -216,6 +216,7 @@ fn fixture(now: u64) -> Value {
             "usage":{"upload":0,"download":340u64*1073741824,"total":750u64*1073741824,"expire":now/1000+2419200}}],
         "phase":"online","activeId":"s0","selectedId":"s0","started":now-1092000,"wanted":true,
         "mode":"mixed","defaultRoute":"vpn","auto":true,"pings":pings,
+        "httpsHosts":["online-edu.mirea.ru","go.microsoft.com"],
         "rules":[{"kind":"folder","path":r"C:\Users\Alex\AppData\Local\Chat","action":"direct"}],
         "logs":[],"check":{"kind":"health","started":now-3800,"finished":now-3500,"nextAt":now+296500}
     })
@@ -293,5 +294,27 @@ fn preview() {
     assert_eq!(app.options[1]["auto"], true);
     for key in ["rules", "defaultRoute", "mode"] {
         assert_eq!(app.options[1][key], state[key]);
+    }
+    state["auto"] = json!(true);
+    app.ui.receive("options", state.clone());
+    app.frame(&state, &data, vec![], None);
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(32., 189.));
+    app.click(&state, &data, pos2(300., 483.));
+    app.frame(&state, &data, vec![], Some("-HTTPS"));
+    app.frame(
+        &state,
+        &data,
+        vec![Event::Paste("\n  example.org  \n\n".into())],
+        None,
+    );
+    app.click(&state, &data, pos2(645., 480.));
+    assert_eq!(app.options.len(), 3);
+    assert_eq!(
+        app.options[2]["httpsHosts"],
+        json!(["online-edu.mirea.ru", "go.microsoft.com", "example.org"])
+    );
+    for key in ["auto", "rules", "defaultRoute", "mode"] {
+        assert_eq!(app.options[2][key], state[key]);
     }
 }

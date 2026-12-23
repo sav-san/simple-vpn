@@ -3,7 +3,7 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.2.1"
+!define VERSION "0.2.2"
 ; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
 Var PreviousExe
@@ -56,6 +56,7 @@ Function .onInit
     StrCpy $PreviousExe "$INSTDIR\VPN Tester.exe"
     IfFileExists "$INSTDIR\${APP}.exe" unknown
   ${ElseIf} $PriorVersion == "0.2.0"
+  ${OrIf} $PriorVersion == "0.2.1"
   ${OrIf} $PriorVersion == "${VERSION}"
     ; Native upgrades and repairs both replace the existing Windows service.
     StrCpy $NativeUpgrade "yes"

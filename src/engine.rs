@@ -275,6 +275,15 @@ impl Engine {
             .and_then(|v| v["delay"].as_i64())
             .unwrap_or(-1)
     }
+    fn flush_dns(&self) -> Result<(), String> {
+        self.request(
+            self.client
+                .post(format!("{}/cache/dns/flush", self.controller)),
+            1000,
+        )?;
+        Ok(())
+    }
+
     pub fn select(&self, id: &str) -> Result<(), String> {
         self.request(
             self.client
@@ -283,8 +292,15 @@ impl Engine {
             3000,
         )?;
         let mut selected = self.diagnostics.selected.lock().unwrap();
+        let switched = !selected.is_empty() && *selected != id;
         *selected = id.to_owned();
         self.diagnostics.incident.store(false, Ordering::Release);
+        drop(selected);
+        if switched {
+            // Protected DoH keeps the same tag across exits. A failed cache
+            // flush must not report a successful selector change as failed.
+            let _ = self.flush_dns();
+        }
         Ok(())
     }
 }
@@ -322,6 +338,7 @@ mod tests {
         assert_eq!(engine.get("/proxies/VPN", 1000).unwrap()["now"], "WAIT");
         assert!(engine.select("unavailable").is_err());
         engine.select("allowed").unwrap();
+        engine.flush_dns().unwrap();
         assert_eq!(engine.get("/proxies/VPN", 1000).unwrap()["now"], "allowed");
         assert_eq!(engine.connections().unwrap()["downloadTotal"], 0);
         assert_eq!(engine.probe_url("allowed", "https://127.0.0.1:1/"), -1);

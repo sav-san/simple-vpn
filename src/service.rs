@@ -2,7 +2,7 @@
 //! but the UI can always poll a snapshot while a probe or import is running.
 use crate::{
     channel,
-    config::{servers, sorted_rules},
+    config::{https_hosts, servers, sorted_rules},
     eligibility::eligible,
     engine::Engine,
     monitor::Monitor,
@@ -73,6 +73,7 @@ fn public(cfg: &V) -> V {
         .collect();
     json!({
         "groups": groups, "rules": cfg["rules"], "defaultRoute": cfg["defaultRoute"],
+        "httpsHosts": https_hosts(cfg).unwrap_or_default(),
         "auto": cfg["auto"], "mode": cfg["mode"], "selectedId": cfg["selectedId"]
     })
 }
@@ -522,6 +523,9 @@ impl Service {
                     cfg[key] = data[key].clone()
                 }
                 cfg["rules"] = sorted_rules(&data["rules"])?;
+                if data.get("httpsHosts").is_some() {
+                    cfg["httpsHosts"] = json!(https_hosts(&data)?);
+                }
                 if cfg["auto"] == false && active.is_string() {
                     cfg["selectedId"] = active
                 }
@@ -836,7 +840,22 @@ mod tests {
             .unwrap();
         assert_eq!(state["phase"], "stopped");
         assert_eq!(state["selectedId"], state["groups"][0]["servers"][0]["id"]);
+        assert_eq!(
+            state["httpsHosts"],
+            json!(["online-edu.mirea.ru", "go.microsoft.com"])
+        );
         let rules = json!([{"kind":"folder","path":"C:/Apps","action":"direct"}]);
+        let mut options = json!({"mode":"mixed","auto":false,"defaultRoute":"vpn","rules":rules,"httpsHosts":["https://bad.example/private"]});
+        assert!(svc.command("options", options.clone()).is_err());
+        assert_eq!(
+            svc.command("state", V::Null).unwrap()["httpsHosts"],
+            state["httpsHosts"]
+        );
+        options["httpsHosts"] = json!(["Portal.example.", "portal.example"]);
+        let changed = svc.command("options", options.clone()).unwrap();
+        assert_eq!(changed["httpsHosts"], json!(["portal.example"]));
+        options["httpsHosts"] = json!([]);
+        svc.command("options", options).unwrap();
         let state = svc
             .command(
                 "options",
@@ -844,11 +863,12 @@ mod tests {
             )
             .unwrap();
         assert!(svc.command("import", json!("invalid")).is_err());
+        assert_eq!(state["httpsHosts"], json!([]));
         let after = Service::load(root.clone())
             .unwrap()
             .command("state", V::Null)
             .unwrap();
-        for key in ["groups", "rules", "selectedId"] {
+        for key in ["groups", "rules", "selectedId", "httpsHosts"] {
             assert_eq!(state[key], after[key])
         }
         assert!(!after.to_string().contains("fake"));

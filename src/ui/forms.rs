@@ -190,7 +190,8 @@ fn entry(
             .id_salt(id)
             .max_rect(r.shrink2(vec2(10., 10.))),
     );
-    let editor = if id == "add" {
+    let multiline = matches!(id, "add" | "https");
+    let editor = if multiline {
         TextEdit::multiline(field)
     } else {
         TextEdit::singleline(field)
@@ -202,7 +203,7 @@ fn entry(
         .desired_width(f32::INFINITY)
         .hint_text(hint);
     ui.painter().rect_filled(r, 7, t.row);
-    let resp = if id == "add" {
+    let resp = if multiline {
         ScrollArea::vertical()
             .id_salt("input")
             .max_height(r.height() - 20.)
@@ -387,6 +388,14 @@ impl Ui {
                     }
                 }
                 paragraph(ui, "При изменении правил туннель перезапустится.", t.muted);
+                if full(ui, "Совместимость HTTPS", "servers", "", t) {
+                    self.open("https");
+                    self.editor = list(&state["httpsHosts"])
+                        .iter()
+                        .filter_map(V::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
             }
             "auto" => {
                 paragraph(ui,"Включите «Авто» рядом с тестом пинга. SimpleVPN выберет доступный сервер с наименьшей задержкой и подключится при загрузке Windows ещё до входа в систему.",t.muted);
@@ -487,6 +496,7 @@ impl Ui {
             "auto" => "Полная автоматизация",
             "menu" => "Серверы",
             "processes" => "Запущенные приложения",
+            "https" => "Совместимость HTTPS",
             "folder" => "Добавить папку",
             _ => "Добавить приложение",
         };
@@ -554,6 +564,27 @@ impl Ui {
                                 self.message="Проверяем профиль…".into();
                                 send(cmd,json!(self.editor));
                             }else{send(cmd,V::Null);}
+                        }
+                    }
+                }
+                "https" => {
+                    paragraph(ui, "Если имя сайта видно при подключении по HTTPS, VPN-сервер сам определит его IP. Прямые подключения не изменятся.", t.muted);
+                    paragraph(ui, "Укажите до 16 точных доменных имён, по одному в строке. Чтобы отключить функцию, очистите список.", t.muted);
+                    let r = band(ui, 124.);
+                    entry(ui, r, &mut self.editor, key, "example.org", focus, t);
+                    ui.add_space(11.);
+                    paragraph(ui, "При изменении списка туннель перезапустится.", t.muted);
+                    let (cancel, yes) = pair(ui, "Сохранить", "primary", t);
+                    close |= cancel;
+                    if yes {
+                        let hosts: Vec<_> = self.editor.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+                        let value = json!(hosts);
+                        if value == state["httpsHosts"] {
+                            close = true;
+                        } else {
+                            self.pending = true;
+                            self.message.clear();
+                            send("options", settings(state, "httpsHosts", value));
                         }
                     }
                 }
