@@ -1,4 +1,4 @@
-use crate::{channel, config::sorted_rules, ui::Ui, windows};
+use crate::{channel, config::sorted_rules, startup, ui::Ui, windows};
 use eframe::egui::{self, ViewportCommand as Cmd};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{json, Value as V};
@@ -11,14 +11,21 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
     MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsIconic, SetForegroundWindow, ShowWindowAsync, SW_HIDE, SW_RESTORE, SW_SHOW,
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            IsIconic, SetForegroundWindow, ShowWindowAsync, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SW_HIDE, SW_RESTORE, SW_SHOW, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+        },
+    },
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Event = (String, V);
@@ -84,21 +91,49 @@ fn action(cmd: &str, mut data: V) -> std::result::Result<V, String> {
         }
     }
 }
+// The client has a single root window. Eframe 0.31 calls set_visible(true)
+// unconditionally after the first frame, even when created with visible=false.
+// Suppress that initial show until an actual tray click or user launch.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+unsafe extern "system" fn start_hidden(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if message == WM_NCDESTROY || !HIDDEN.load(Ordering::Acquire) {
+        RemoveWindowSubclass(hwnd, Some(start_hidden), id);
+    } else if message == WM_WINDOWPOSCHANGING && l != 0 {
+        // Windows passes a mutable WINDOWPOS for this message only.
+        let pos = &mut *(l as *mut WINDOWPOS);
+        pos.flags = (pos.flags & !SWP_SHOWWINDOW) | SWP_NOACTIVATE;
+    }
+    DefSubclassProc(hwnd, message, w, l)
+}
+
 #[derive(Clone)]
 struct Window {
     hwnd: isize,
     ctx: egui::Context,
     tx: Sender<Event>,
-    hidden: Arc<AtomicBool>,
 }
 impl Window {
     fn event(&self, cmd: &str, v: V) {
+        let startup_error = matches!(cmd, "state" | "options")
+            && v["auto"]
+                .as_bool()
+                .is_some_and(|auto| startup::sync(auto).is_err());
         if self.tx.send((cmd.to_string(), v)).is_ok() {
+            if startup_error {
+                let _ = self.tx.send(("error".into(), json!("Не удалось настроить автозапуск значка и уведомлений. Проверьте параметры входа Windows.")));
+            }
             self.ctx.request_repaint()
         }
     }
     fn show(&self) {
-        self.hidden.store(false, Ordering::Relaxed);
+        HIDDEN.store(false, Ordering::Release);
         unsafe {
             let h = self.hwnd as _;
             ShowWindowAsync(
@@ -114,7 +149,7 @@ impl Window {
         self.ctx.request_repaint()
     }
     fn hide(&self) {
-        self.hidden.store(true, Ordering::Relaxed);
+        HIDDEN.store(true, Ordering::Release);
         unsafe {
             ShowWindowAsync(self.hwnd as _, SW_HIDE);
         }
@@ -141,7 +176,10 @@ impl Window {
         for (cmd, title) in [
             ("open", "Открыть SimpleVPN"),
             ("stop", "Отключить VPN"),
-            ("quit", "Закрыть окно и значок • VPN продолжит работу"),
+            (
+                "quit",
+                "Закрыть окно и значок • VPN продолжит работу без уведомлений",
+            ),
         ] {
             menu.append(&MenuItem::with_id(cmd, title, true, None))?;
         }
@@ -219,15 +257,59 @@ impl eframe::App for App {
             .store(self.ui.analytics_open(), Ordering::Relaxed);
     }
 }
+// The service may still be starting when Windows processes the Run key.
+// A failed or outdated startup entry must never open the full desktop UI.
+fn tray_enabled() -> bool {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if let Ok(state) = action("state", V::Null) {
+            if let Some(enabled) = state["auto"].as_bool() {
+                let _ = startup::sync(enabled);
+                return enabled;
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    false
+}
+
 pub fn run() -> Result<()> {
+    let tray_only = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--tray");
+    if tray_only && !tray_enabled() {
+        return Ok(());
+    }
     let path =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?).join("SimpleVPN");
     fs::create_dir_all(&path)?;
     let endpoint = path.join("window.json");
     let deep = launch_url();
-    if channel::request(&endpoint, "show", deep.clone()).is_ok() {
-        return Ok(());
+    // Acquire the per-user lock before creating the window. A launch from
+    // Explorer can race the login shortcut before either RPC endpoint exists.
+    let instance = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.join("window.lock"))?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match instance.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if tray_only || channel::request(&endpoint, "show", deep.clone()).is_ok() {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err("SimpleVPN desktop is not responding".into());
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
     }
+    HIDDEN.store(tray_only, Ordering::Release);
     let icon =
         image::load_from_memory_with_format(include_bytes!("../app.ico"), image::ImageFormat::Ico)?
             .to_rgba8();
@@ -240,6 +322,8 @@ pub fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(image)
+            .with_active(!tray_only)
+            .with_visible(!tray_only)
             .with_inner_size([1013., 662.])
             .with_min_inner_size([880., 570.])
             .with_decorations(false),
@@ -273,8 +357,12 @@ pub fn run() -> Result<()> {
                 hwnd: hwnd.hwnd.get(),
                 ctx,
                 tx,
-                hidden: Arc::default(),
             };
+            if tray_only
+                && unsafe { SetWindowSubclass(window.hwnd as _, Some(start_hidden), 1, 0) } == 0
+            {
+                return Err("Could not start in the notification area".into());
+            }
             let tray = window.tray(tray).map_err(|e| e.to_string())?;
             let second = window.clone();
             channel::serve(&endpoint, move |cmd, data| {
@@ -290,6 +378,7 @@ pub fn run() -> Result<()> {
             if deep.is_string() {
                 window.event("import-url", deep)
             }
+            thread::spawn(crate::notices::listen);
             let analytics = Arc::new(AtomicBool::new(false));
             let poll = window.clone();
             let stats = analytics.clone();
@@ -297,7 +386,7 @@ pub fn run() -> Result<()> {
                 let mut last = 0;
                 loop {
                     let mut wait = 750;
-                    if !poll.hidden.load(Ordering::Relaxed) {
+                    if !HIDDEN.load(Ordering::Acquire) {
                         match action("state", V::Null) {
                             Ok(v) => {
                                 if ["check", "test"].iter().any(|k| {

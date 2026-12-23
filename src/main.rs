@@ -12,10 +12,15 @@ mod eligibility;
 mod engine;
 mod flags;
 mod monitor;
+mod notices;
+#[cfg(windows)]
+mod popup;
 #[cfg(all(test, not(windows)))]
 mod preview;
 mod profiles;
 mod service;
+#[cfg(windows)]
+mod startup;
 mod traffic;
 mod ui;
 #[cfg(windows)]
@@ -34,5 +39,9 @@ fn main() {
 }
 #[cfg(not(windows))]
 fn main() {
-    println!("SimpleVPN 0.2.0 — Windows x64");
+    println!(concat!(
+        "SimpleVPN ",
+        env!("CARGO_PKG_VERSION"),
+        " — Windows x64"
+    ));
 }

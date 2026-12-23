@@ -763,7 +763,10 @@ fn download(input: &str, deadline: Instant) -> Option<(String, HeaderMap)> {
             .ok()?;
         let response = client
             .get(url.clone())
-            .header("User-Agent", "SimpleVPN/0.2.0")
+            .header(
+                "User-Agent",
+                concat!("SimpleVPN/", env!("CARGO_PKG_VERSION")),
+            )
             .header("Accept-Encoding", "identity")
             .send()
             .ok()?;

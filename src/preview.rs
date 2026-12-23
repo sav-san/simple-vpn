@@ -94,6 +94,7 @@ struct Preview {
     textures: HashMap<TextureId, ColorImage>,
     time: f64,
     actions: Vec<String>,
+    options: Vec<Value>,
 }
 
 impl Preview {
@@ -107,7 +108,10 @@ impl Preview {
             ..Default::default()
         };
         let output = self.ctx.run(input, |ctx| {
-            self.ui.render(ctx, state, data, &mut |cmd, _| {
+            self.ui.render(ctx, state, data, &mut |cmd, data| {
+                if cmd == "options" {
+                    self.options.push(data);
+                }
                 self.actions.push(cmd.to_string())
             });
         });
@@ -239,7 +243,7 @@ fn preview() {
     app.frame(&state, &data, vec![], Some("-Analytics"));
     app.click(&state, &data, pos2(32., 144.));
     assert!(!app.ui.analytics_open());
-    app.click(&state, &data, pos2(777., 392.));
+    app.click(&state, &data, pos2(713., 402.));
     assert!(app.actions.iter().any(|cmd| cmd == "test"));
     app.click(&state, &data, pos2(777., 231.));
     assert!(app.actions.iter().any(|cmd| cmd == "stop"));
@@ -247,6 +251,10 @@ fn preview() {
     app.click(&state, &data, pos2(492., 172.));
     app.frame(&state, &data, vec![], Some("-Group"));
     app.click(&state, &data, pos2(685., 245.));
+    app.click(&state, &data, pos2(902., 402.));
+    assert_eq!(app.actions.last().unwrap(), "options");
+    state["auto"] = json!(false);
+    app.ui.receive("options", state.clone());
     state["phase"] = json!("stopped");
     state["wanted"] = json!(false);
     state["activeId"] = Value::Null;
@@ -256,7 +264,7 @@ fn preview() {
     app.click(&state, &data, pos2(777., 231.));
     assert_eq!(app.actions.last().unwrap(), "connect");
     app.click(&state, &data, pos2(32., 189.));
-    app.click(&state, &data, pos2(298., 385.));
+    app.click(&state, &data, pos2(298., 327.));
     assert_eq!(app.actions.last().unwrap(), "processes");
     app.ui.receive(
         "processes",
@@ -268,4 +276,22 @@ fn preview() {
     );
     app.frame(&state, &data, vec![], None);
     app.frame(&state, &data, vec![], Some("-Processes"));
+    app.click(&state, &data, pos2(686., 185.));
+    app.click(&state, &data, pos2(32., 144.));
+    assert_eq!(app.options.len(), 1);
+    assert_eq!(app.options[0]["auto"], false);
+    assert_eq!(app.options[0]["rules"], state["rules"]);
+    app.actions.clear();
+    app.click(&state, &data, pos2(902., 402.));
+    assert!(
+        app.actions.is_empty(),
+        "auto needs confirmation before activation"
+    );
+    app.frame(&state, &data, vec![], Some("-Auto"));
+    app.click(&state, &data, pos2(644., 401.));
+    assert_eq!(app.options.len(), 2);
+    assert_eq!(app.options[1]["auto"], true);
+    for key in ["rules", "defaultRoute", "mode"] {
+        assert_eq!(app.options[1][key], state[key]);
+    }
 }

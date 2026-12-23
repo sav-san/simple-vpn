@@ -6,6 +6,7 @@ use crate::{
     eligibility::eligible,
     engine::Engine,
     monitor::Monitor,
+    notices::{Inbox, Session},
     now, profiles,
     traffic::Traffic,
 };
@@ -150,6 +151,8 @@ struct Inner {
     backoff: u64,
     signal: &'static str,
     no_nodes: bool,
+    inbox: Arc<Inbox>,
+    notices: Option<Session>,
 }
 impl Inner {
     fn log(&mut self, s: &str) {
@@ -167,6 +170,11 @@ impl Inner {
         self.test_status = V::Null;
     }
     fn halt(&mut self) {
+        self.inbox.reset();
+        self.notices = None;
+        self.stop_engine()
+    }
+    fn stop_engine(&mut self) {
         self.serial += 1;
         self.retry = 0;
         self.wanted = false;
@@ -249,6 +257,8 @@ impl Service {
             backoff: 2000,
             signal: "",
             no_nodes: false,
+            inbox: Arc::default(),
+            notices: None,
         };
         i.halt();
         i.log("Фоновая служба запущена");
@@ -271,7 +281,10 @@ impl Service {
         if i.serial != serial {
             return;
         }
-        i.halt();
+        i.stop_engine();
+        if let Some(notices) = &i.notices {
+            notices.failed()
+        }
         i.log(reason);
         i.wanted = i.cfg["auto"] == true;
         i.pending = json!({"phase":"offline","reason":reason,"activeId":null,"started":0});
@@ -290,6 +303,18 @@ impl Service {
             i.pending = json!({"phase":"offline","reason":"Нет подходящих зарубежных серверов. Проверьте названия или отключите автоматизацию."});
             return;
         }
+        i.notices = if auto && cfg["mode"] != "direct" {
+            Some(
+                i.inbox.begin(
+                    servers(&cfg)
+                        .filter(|s| allowed.iter().any(|id| id == text(&s["id"])))
+                        .map(|s| (text(&s["id"]).to_owned(), text(&s["name"]).to_owned())),
+                ),
+            )
+        } else {
+            None
+        };
+        let notices = i.notices.clone();
         i.serial += 1;
         i.wanted = true;
         i.no_nodes = false;
@@ -313,7 +338,7 @@ impl Service {
                 .find(|id| cfg["selectedId"] == id.as_str())
                 .unwrap_or(&allowed[0])
                 .clone();
-            let m = Monitor::new(engine.clone(), allowed, auto);
+            let m = Monitor::new(engine.clone(), allowed, auto, notices);
             {
                 let mut i = svc.inner.lock().unwrap();
                 if i.serial != serial {
@@ -361,7 +386,7 @@ impl Service {
                     return;
                 }
             };
-            let m = Monitor::new(engine.clone(), all, false);
+            let m = Monitor::new(engine.clone(), all, false, None);
             {
                 let mut i = svc.inner.lock().unwrap();
                 if i.test_id != id {
@@ -424,6 +449,11 @@ impl Service {
         Ok(())
     }
     pub fn command(self: &Arc<Self>, cmd: &str, data: V) -> R<V> {
+        if cmd == "notices" {
+            // Never hold the service lock while waiting for the next event.
+            let inbox = self.inner.lock().unwrap().inbox.clone();
+            return Ok(inbox.next(&data, Duration::from_secs(30)));
+        }
         if cmd == "state" {
             return Ok(self.inner.lock().unwrap().state());
         }
@@ -673,6 +703,46 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_receives_automatic_events_over_local_ipc() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let svc = Service::load(root.clone()).unwrap();
+        let endpoint = root.join("endpoint.json");
+        let control = svc.clone();
+        channel::serve(&endpoint, move |cmd, data| control.command(cmd, data)).unwrap();
+        let session = svc
+            .inner
+            .lock()
+            .unwrap()
+            .inbox
+            .begin([("one".into(), "Latvia".into())].into_iter());
+        let client = endpoint.clone();
+        let waiting = thread::spawn(move || channel::request(&client, "notices", V::Null).unwrap());
+        assert_eq!(
+            channel::request(&endpoint, "state", V::Null).unwrap()["phase"],
+            "stopped"
+        );
+        session.connected("one", 21);
+        let first = waiting.join().unwrap();
+        assert_eq!(first["detail"], "Latvia  ·  Пинг 21 мс");
+        session.failed();
+        session.connected("one", 42);
+        let loss = channel::request(&endpoint, "notices", first["id"].clone()).unwrap();
+        let restored = channel::request(&endpoint, "notices", loss["id"].clone()).unwrap();
+        assert!(loss["title"].as_str().unwrap().contains("потеряно"));
+        assert_eq!(restored["detail"], "Latvia  ·  Пинг 42 мс");
+        svc.command("stop", V::Null).unwrap();
+        session.failed();
+        assert!(svc
+            .inner
+            .lock()
+            .unwrap()
+            .inbox
+            .next(&V::Null, Duration::ZERO)
+            .is_null());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn read_actual_v012_store_and_refresh_without_losing_selection() {
         // Generated offline by the v0.1.2 service with two synthetic Trojan links.

@@ -3,12 +3,13 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.2.0"
+!define VERSION "0.2.1"
 ; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
 Var PreviousExe
 Var LegacyTask
 Var PriorVersion
+Var NativeUpgrade
 Name "${APP}"
 OutFile "${BUILD}/${APP}-${VERSION}-x64-Setup.exe"
 RequestExecutionLevel admin
@@ -20,7 +21,7 @@ InstallDir "$PROGRAMFILES64\${APP}"
 !define MUI_WELCOMEPAGE_TEXT "Перед обновлением закройте приложение через меню значка в трее. Подписки и правила сохранятся. При замене сетевой службы VPN прервётся, трафик может идти напрямую.$\r$\n$\r$\nСлужба SimpleVPN работает с правами SYSTEM и запускается при загрузке Windows. Маршруты действуют для всего ПК. Управление доступно учётной записи, подтвердившей установку.$\r$\n$\r$\nТестовая версия для личного ПК."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "Откройте ${APP} через меню «Пуск». Для ручного подключения нажмите кнопку питания. При включённой автоматизации клиент подключится сам. Если список пуст, добавьте серверы кнопкой «+»."
+!define MUI_FINISHPAGE_TEXT "Откройте ${APP} через меню «Пуск». Если список пуст, добавьте серверы кнопкой «+». Для ручного подключения нажмите кнопку питания. Автоматический режим можно включить рядом с кнопкой проверки пинга."
 !insertmacro MUI_PAGE_FINISH
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "${APP} будет отключён. Удалятся приложение, служба и все сохранённые подписки и правила."
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -54,8 +55,11 @@ Function .onInit
     StrCmp $INSTDIR "$PROGRAMFILES64\VPN Tester" 0 unknown
     StrCpy $PreviousExe "$INSTDIR\VPN Tester.exe"
     IfFileExists "$INSTDIR\${APP}.exe" unknown
+  ${ElseIf} $PriorVersion == "0.2.0"
+  ${OrIf} $PriorVersion == "${VERSION}"
+    ; Native upgrades and repairs both replace the existing Windows service.
+    StrCpy $NativeUpgrade "yes"
   ${ElseIf} $PriorVersion != "0.1.2"
-  ${AndIf} $PriorVersion != "${VERSION}"
     Goto unknown
   ${EndIf}
   IfFileExists "$INSTDIR\Uninstall.exe" 0 unknown
@@ -66,7 +70,7 @@ Function .onInit
   IfFileExists "$INSTDIR\Uninstall.previous.exe" unknown
   IfFileExists "$INSTDIR\SimpleVPN.previous.exe" unknown
   IfFileExists "$INSTDIR\agent\core.previous\*.*" unknown
-  ${If} $PriorVersion != "${VERSION}"
+  ${If} $NativeUpgrade != "yes"
     IfFileExists "$INSTDIR\resources\app\package.json" 0 unknown
     IfFileExists "$INSTDIR\agent\service.js" 0 unknown
     IfFileExists "$INSTDIR\agent\node.exe" 0 unknown
@@ -168,7 +172,7 @@ Section
     !insertmacro Task "/End"
     !insertmacro Run "SimpleVPN.next.exe" "--stop-legacy"
     StrCmp $0 0 0 resumePrevious
-  ${ElseIf} $PriorVersion == "${VERSION}"
+  ${ElseIf} $NativeUpgrade == "yes"
     !insertmacro Run "SimpleVPN.exe" "--remove-service"
     StrCmp $0 0 0 failed
   ${EndIf}
@@ -272,7 +276,7 @@ Section
     ${If} $LegacyTask != ""
       !insertmacro Task "/Change /Enable"
       !insertmacro Task "/Run"
-    ${ElseIf} $PriorVersion == "${VERSION}"
+    ${ElseIf} $NativeUpgrade == "yes"
       !insertmacro Run "SimpleVPN.exe" "--install-service"
     ${EndIf}
   failed:
@@ -317,6 +321,11 @@ Section "Uninstall"
     Abort
   ${EndIf}
   DeleteRegKey HKLM "${UNKEY}"
+  ; Leave a user-customized startup command (or another installation) alone.
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
+  ${If} $0 S== '"$INSTDIR\${APP}.exe" --tray'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
+  ${EndIf}
   !insertmacro RemoveScheme simplevpn
   !insertmacro RemoveScheme vpntester
   Delete "$SMPROGRAMS\${APP}.lnk"

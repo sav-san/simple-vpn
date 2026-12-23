@@ -86,21 +86,6 @@ fn ping(state: &V, now: i64) -> (String, String, bool) {
     (title, lines.join(" · "), busy)
 }
 
-fn gradient_circle(p: &Painter, c: Pos2, r: f32, start: Color32, end: Color32) {
-    let mut mesh = Mesh::default();
-    let value =
-        |ratio: f32| Color32::from_gray(lerp(start.r() as f32..=end.r() as f32, ratio) as u8);
-    mesh.colored_vertex(c, value(0.5));
-    for i in 0..=96 {
-        let v = Vec2::angled(TAU * i as f32 / 96.);
-        mesh.colored_vertex(c + r * v, value((1. + v.dot(vec2(0.42, 0.905))) * 0.5));
-        if i > 0 {
-            mesh.add_triangle(0, i, i + 1);
-        }
-    }
-    p.add(Shape::mesh(mesh));
-}
-
 fn background(p: &Painter, r: Rect, t: Theme) {
     p.rect_filled(r, 0, t.gray(10, 244));
     // Original curved ribbons, represented as strips with varying opacity.
@@ -169,37 +154,34 @@ impl Ui {
         let offline = state["phase"] == "offline" || !disconnected.is_empty();
         let wanted = state["wanted"] == true;
         let status = if !disconnected.is_empty() {
-            "НЕТ СВЯЗИ"
+            "Нет связи"
         } else if offline {
-            "НЕТ СОЕДИНЕНИЯ"
+            "Нет соединения"
         } else if active && direct {
-            "НАПРЯМУЮ"
+            "Напрямую"
         } else if online {
-            "ПОДКЛЮЧЁН"
+            "Подключено"
         } else if wanted {
-            "ПОДКЛЮЧЕНИЕ"
+            "Подключение…"
         } else {
-            "ОТКЛЮЧЁН"
+            "Отключено"
         };
         let time = now();
         let timer = online && ms(&state["started"]) > 0;
-        let center = pos2(
-            r.center().x,
-            picker.bottom()
-                + 112.
-                + if compact {
-                    8.
-                } else {
-                    ((r.height() + 30.) * 0.047).clamp(12., 65.)
-                },
-        );
-        let power =
-            click(ui, Rect::from_center_size(center, Vec2::splat(150.))).on_hover_text(if wanted {
+        let size = if compact { 70. } else { 80. };
+        let gap = if compact {
+            24.
+        } else {
+            (r.height() * 0.07).clamp(34., 80.)
+        };
+        let center = pos2(r.center().x, picker.bottom() + gap + size);
+        let power = click(ui, Rect::from_center_size(center, Vec2::splat(2. * size)))
+            .on_hover_text(if wanted {
                 "Отключить"
             } else {
                 "Подключить"
             });
-        if power.clicked() {
+        if power.clicked() && disconnected.is_empty() {
             if wanted {
                 send("stop", V::Null)
             } else if all(state).next().is_none() {
@@ -208,92 +190,62 @@ impl Ui {
                 send("connect", V::Null)
             }
         }
-        p.circle_stroke(
-            center,
-            111.5,
-            Stroke::new(
-                1.,
-                if online {
-                    t.green.linear_multiply(0.4)
-                } else {
-                    t.muted.linear_multiply(0.24)
-                },
-            ),
-        );
-        for n in 0..60 {
-            let v = Vec2::angled(TAU * n as f32 / 60.);
-            let major = n % 5 == 0;
-            let col = t
-                .muted
-                .linear_multiply(if online { 0.85 } else { 0.5 } * if major { 1. } else { 0.68 });
-            p.line_segment(
-                [
-                    center + v * 104.,
-                    center + v * if major { 97. } else { 100. },
-                ],
-                Stroke::new(1.3, col),
-            );
-        }
-        for radius in 91..100 {
-            p.circle_filled(
-                center + vec2(0., 5.),
-                radius as f32,
-                Color32::from_black_alpha(if t.light { 2 } else { 12 }),
-            );
-        }
-        gradient_circle(&p, center, 91., t.gray(59, 201), t.gray(16, 246));
-        p.circle_filled(center, 80., t.bar);
-        p.circle_stroke(center, 80., Stroke::new(1., t.gray(42, 205)));
-        let radius = if power.is_pointer_button_down_on() {
-            73.
+        let color = if online {
+            t.green
+        } else if offline {
+            t.danger
         } else {
-            75.
+            t.text
         };
-        gradient_circle(
-            &p,
-            center,
-            radius,
-            t.gray(if power.hovered() { 45 } else { 38 }, 255),
-            t.gray(19, 233),
-        );
-        p.circle_stroke(
-            center,
-            radius - 0.5,
-            Stroke::new(1., if power.hovered() { t.muted } else { t.edge }),
-        );
-        icon(
-            &p,
-            "power",
-            center - vec2(0., if timer { 25. } else { 14. }),
-            34.,
-            if online {
-                t.green
-            } else if offline {
-                t.danger
+        let radius = size
+            - if power.is_pointer_button_down_on() {
+                2.
             } else {
-                t.text
-            },
-        );
+                0.
+            };
+        let fill = if power.hovered() { t.hover } else { t.row };
+        let line = if online || offline {
+            color.gamma_multiply(if power.hovered() { 1. } else { 0.70 })
+        } else if power.hovered() {
+            t.muted
+        } else {
+            t.gray(85, 170)
+        };
+        p.circle_filled(center, radius, fill);
+        if online {
+            p.circle_filled(center, radius - 1., t.green.gamma_multiply(0.045));
+        }
+        p.circle_stroke(center, radius - 0.8, Stroke::new(1.6, line));
+        icon(&p, "power", center, radius * 0.70, color);
+        let under = center + vec2(0., size);
         label(
             &p,
-            center + vec2(0., if timer { 12. } else { 23. }),
+            under + vec2(0., if timer { 28. } else { 36. }),
             Align2::CENTER_CENTER,
             status,
-            11.5,
+            19.,
             t.text,
         );
         if timer {
             label(
                 &p,
-                center + vec2(0., 33.),
+                under + vec2(0., 51.),
                 Align2::CENTER_CENTER,
                 &clock(time - ms(&state["started"])),
                 14.,
-                t.text,
+                t.muted,
             );
         }
-        let ping_center = center + vec2(0., 112. + if compact { 10. } else { 22. } + 27.);
-        let ping_rect = Rect::from_center_size(ping_center, vec2(266., 54.));
+
+        // Both actions share a single row. Only the ping control displays
+        // progress, timing and countdowns. Auto remains independently clickable.
+        let row = Rect::from_center_size(
+            under + vec2(0., if compact { 101. } else { 111. }),
+            vec2((r.width() - 42.).min(370.), 56.),
+        );
+        let auto_rect = Rect::from_min_max(pos2(row.right() - 117., row.top()), row.max);
+        let ping_rect = Rect::from_min_max(row.min, pos2(auto_rect.left() - 10., row.bottom()));
+        let ping_center = ping_rect.center();
         let (heading, details, busy) = ping(state, time);
         let enabled = !busy && disconnected.is_empty();
         let hover = if enabled {
@@ -309,18 +261,25 @@ impl Ui {
         } else {
             false
         };
-        p.rect_filled(
-            ping_rect,
-            11,
-            if hover { t.gray(222, 55) } else { t.accent },
-        );
+        let surface = |hover| {
+            if hover {
+                t.gray(43, 222)
+            } else {
+                t.gray(29, 234)
+            }
+        };
+        p.rect_filled(ping_rect, 11, surface(hover));
+        outline(&p, ping_rect, 11, if hover { t.muted } else { t.edge });
         let measure = |text: &str, size: f32| {
-            p.layout_no_wrap(text.into(), FontId::proportional(size), t.contrast)
+            p.layout_no_wrap(text.into(), FontId::proportional(size), t.text)
                 .size()
                 .x
         };
-        let len = measure(&heading, 14.).max(measure(&details, 11.)).min(210.);
-        let a = ping_center - vec2((len + 34.) * 0.5 - 11., 0.);
+        let available = ping_rect.width() - 52.;
+        let text_width = measure(&heading, 14.)
+            .max(measure(&details, 11.))
+            .min(available);
+        let a = ping_center - vec2((text_width + 33.) * 0.5 - 10., 0.);
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(32));
             let angle = (time % 1000) as f32 / 1000. * TAU;
@@ -328,25 +287,80 @@ impl Ui {
                 (0..32)
                     .map(|i| a + Vec2::angled(angle + i as f32 * 0.16) * 9.)
                     .collect(),
-                Stroke::new(2., t.contrast),
+                Stroke::new(2., t.text),
             ));
         } else {
-            icon(&p, "test", a, 22., t.contrast);
+            icon(&p, "test", a, 22., t.text);
         }
         let origin = a + vec2(23., 0.);
-        left(
+        limited(
             &p,
-            origin - vec2(0., if details.is_empty() { 0. } else { 8. }),
+            bounds(
+                origin.x,
+                origin.y - if details.is_empty() { 10. } else { 19. },
+                available,
+                20.,
+            ),
             &heading,
             14.,
-            t.contrast,
+            t.text,
         );
+        if !details.is_empty() {
+            let font_size = if measure(&details, 11.) > available {
+                10.
+            } else {
+                11.
+            };
+            limited(
+                &p,
+                bounds(origin.x, origin.y + 2., available, 16.),
+                &details,
+                font_size,
+                t.muted,
+            );
+        }
+        let automatic = state["auto"] == true;
+        let mut auto_hover = false;
+        if disconnected.is_empty() && !self.pending {
+            let response = click(ui, auto_rect).on_hover_text(if automatic {
+                "Выключить автоматизацию"
+            } else {
+                "Включить полную автоматизацию"
+            });
+            auto_hover = response.hovered();
+            if response.clicked() {
+                if automatic {
+                    self.pending = true;
+                    send("options", settings(state, "auto", json!(false)));
+                } else {
+                    self.open("auto");
+                }
+            }
+        }
+        p.rect_filled(auto_rect, 11, surface(auto_hover));
+        outline(&p, auto_rect, 11, if auto_hover { t.muted } else { t.edge });
         left(
             &p,
-            origin + vec2(0., 10.),
-            &details,
-            11.,
-            t.contrast.linear_multiply(0.76),
+            auto_rect.left_center() + vec2(16., 0.),
+            "Авто",
+            15.,
+            t.text,
+        );
+        let switch =
+            Rect::from_center_size(auto_rect.right_center() - vec2(34., 0.), vec2(38., 22.));
+        p.rect_filled(
+            switch,
+            11,
+            if automatic { t.green } else { t.gray(75, 176) },
+        );
+        p.circle_filled(
+            switch.center() + vec2(if automatic { 8. } else { -8. }, 0.),
+            8.,
+            if automatic {
+                t.gray(22, 255)
+            } else {
+                t.gray(218, 255)
+            },
         );
         let note = if !disconnected.is_empty() {
             disconnected

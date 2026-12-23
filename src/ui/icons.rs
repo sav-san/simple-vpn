@@ -142,6 +142,11 @@ pub(super) fn icon(p: &Painter, name: &str, c: Pos2, size: f32, color: Color32) 
         if pts.len() == 2 && pts[0].distance(pts[1]) < 0.5 {
             p.circle_filled(pts[0], scale * 1.65, color);
         } else {
+            if name == "power" {
+                for &pt in [pts.first().unwrap(), pts.last().unwrap()] {
+                    p.circle_filled(pt, stroke.width * 0.5, color);
+                }
+            }
             p.add(Shape::line(pts, stroke));
         }
     }

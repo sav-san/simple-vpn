@@ -69,11 +69,17 @@ fn sing_box_failover_and_recovery() {
         || false,
     )
     .unwrap();
-    let monitor = Monitor::with_backend(Arc::new(Loopback(engine.clone())), ids, true);
+    let inbox = Arc::new(crate::notices::Inbox::default());
+    let session = inbox.begin(ids.iter().map(|id| (id.clone(), format!("Node {id}"))));
+    let monitor =
+        Monitor::with_backend(Arc::new(Loopback(engine.clone())), ids, true, Some(session));
+    let next = |ack: &V| inbox.next(ack, std::time::Duration::ZERO);
     let due = || monitor.tick_at("", monitor.snapshot()["check"]["nextAt"].as_u64().unwrap());
 
     monitor.start().unwrap();
     assert_eq!(monitor.snapshot()["activeId"], "fast");
+    let initial = next(&V::Null);
+    assert!(initial["detail"].as_str().unwrap().contains("Node fast"));
     let hits = peers.online("backup slow");
     for id in ["fast", "backup", "slow"] {
         assert_eq!(hits[id], 3);
@@ -81,10 +87,24 @@ fn sing_box_failover_and_recovery() {
     assert_eq!(engine.probe_url("VPN", URL), -1);
     monitor.tick("dial");
     assert_eq!(monitor.snapshot()["phase"], "degraded");
+    assert!(next(&initial["id"]).is_null());
     assert_eq!(monitor.snapshot()["activeId"], "fast");
     due();
     assert_eq!(monitor.snapshot()["activeId"], "backup");
     assert!(engine.probe_url("VPN", URL) >= 0);
+    let loss = next(&V::Null);
+    let restored = next(&loss["id"]);
+    assert!(loss["title"].as_str().unwrap().contains("потеряно"));
+    assert!(restored["title"]
+        .as_str()
+        .unwrap()
+        .contains("восстановлено"));
+    let ping = monitor.snapshot()["pings"]["backup"].as_i64().unwrap();
+    assert_eq!(
+        restored["detail"],
+        format!("Node backup  ·  Пинг {ping} мс")
+    );
+    assert!(next(&restored["id"]).is_null());
     let hits = peers.online("");
     assert_eq!(hits["backup"], 5);
     assert_eq!(hits["slow"], 4);
@@ -97,6 +117,11 @@ fn sing_box_failover_and_recovery() {
     due();
     assert_eq!(monitor.snapshot()["activeId"], "slow");
     assert!(engine.probe_url("VPN", URL) >= 0);
+    let loss = next(&V::Null);
+    let restored = next(&loss["id"]);
+    assert!(loss["title"].as_str().unwrap().contains("потеряно"));
+    assert!(restored["detail"].as_str().unwrap().contains("Node slow"));
+    assert!(next(&restored["id"]).is_null());
     monitor.stop();
     engine.stop();
 }

@@ -1,6 +1,6 @@
 //! Synchronous monitor driven by the network worker. Only the operation gate is
 //! held during blocking I/O, so snapshots and cancellation remain responsive.
-use crate::engine::Engine;
+use crate::{engine::Engine, notices::Session};
 use serde_json::{json, Value as V};
 use std::collections::HashMap;
 use std::sync::{
@@ -130,18 +130,30 @@ pub struct Monitor {
     auto: bool,
     state: Mutex<State>,
     operation: Mutex<()>,
+    notices: Option<Session>,
 }
 impl Monitor {
-    pub fn new(engine: Arc<Engine>, ids: Vec<String>, auto: bool) -> Arc<Self> {
-        Self::with_backend(engine, ids, auto)
+    pub fn new(
+        engine: Arc<Engine>,
+        ids: Vec<String>,
+        auto: bool,
+        notices: Option<Session>,
+    ) -> Arc<Self> {
+        Self::with_backend(engine, ids, auto, notices)
     }
-    fn with_backend(backend: Arc<dyn Backend>, ids: Vec<String>, auto: bool) -> Arc<Self> {
+    fn with_backend(
+        backend: Arc<dyn Backend>,
+        ids: Vec<String>,
+        auto: bool,
+        notices: Option<Session>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             ids,
             auto,
             state: Mutex::new(State::default()),
             operation: Mutex::new(()),
+            notices: if auto { notices } else { None },
         })
     }
     pub fn snapshot(&self) -> V {
@@ -209,7 +221,7 @@ impl Monitor {
             old
         };
         let delay = self.backend.probe(id);
-        let ok = delay >= 0 && self.activate(id, "Сервер выбран вручную");
+        let ok = delay >= 0 && self.activate(id, "Сервер выбран вручную", None);
         let mut s = self.state.lock().unwrap();
         if s.cancelled {
             return Err(CANCELLED.into());
@@ -302,7 +314,7 @@ impl Monitor {
         measured.into_inner().unwrap()
     }
 
-    fn activate(&self, id: &str, reason: &'static str) -> bool {
+    fn activate(&self, id: &str, reason: &'static str, auto_ping: Option<i64>) -> bool {
         if self.cancelled() || self.backend.select(id).is_err() {
             return false;
         }
@@ -317,6 +329,13 @@ impl Monitor {
         s.running = true;
         s.quiet_until = 0;
         s.update("online", reason);
+        if let Some(notices) = &self.notices {
+            if let Some(delay) = auto_ping {
+                notices.connected(id, delay);
+            } else {
+                notices.manual();
+            }
+        }
         true
     }
 
@@ -327,6 +346,11 @@ impl Monitor {
                 return;
             }
             if failed.is_some() {
+                // Notify before measuring the alternatives, even if switching
+                // completes between two desktop refreshes.
+                if let Some(notices) = &self.notices {
+                    notices.failed();
+                }
                 s.update("switching", "Выбираем резервный сервер");
                 "Подключён резервный сервер"
             } else {
@@ -346,7 +370,7 @@ impl Monitor {
         candidates.retain(|id| results.get(*id).is_some_and(|ms| *ms >= 0));
         candidates.sort_by_key(|id| results[*id]);
         for id in candidates {
-            if self.activate(id, reason) {
+            if self.activate(id, reason, Some(results[id])) {
                 return;
             }
         }
@@ -355,6 +379,9 @@ impl Monitor {
             s.active = None;
             s.started = 0;
             s.update("offline", "Нет доступных серверов.");
+            if let Some(notices) = &self.notices {
+                notices.failed();
+            }
         }
     }
 
@@ -442,7 +469,12 @@ mod tests {
         f.set("a", &[10]);
         f.set("b", &[30]);
         f.set("c", &[50]);
-        let m = Monitor::with_backend(f.clone(), vec!["a".into(), "b".into(), "c".into()], auto);
+        let m = Monitor::with_backend(
+            f.clone(),
+            vec!["a".into(), "b".into(), "c".into()],
+            auto,
+            None,
+        );
         (f, m)
     }
     fn deadline(m: &Monitor) -> u64 {
@@ -450,6 +482,30 @@ mod tests {
     }
     fn due(m: &Monitor) {
         m.tick_at("", deadline(m));
+    }
+    #[test]
+    fn no_popup_for_user_actions_or_routine_health_checks() {
+        let (backend, _) = fixture(true);
+        let inbox = Arc::new(crate::notices::Inbox::default());
+        let session = inbox.begin(std::iter::empty());
+        let m = Monitor::with_backend(
+            backend.clone(),
+            vec!["a".into(), "b".into()],
+            true,
+            Some(session),
+        );
+        m.manual("a").unwrap();
+        due(&m);
+        m.manual("b").unwrap();
+        m.stop();
+        assert!(inbox.next(&V::Null, std::time::Duration::ZERO).is_null());
+        let s = inbox.begin(std::iter::empty());
+        let manual = Monitor::with_backend(backend.clone(), vec!["a".into()], false, Some(s));
+        manual.manual("a").unwrap();
+        backend.set("a", &[-1]);
+        due(&manual);
+        due(&manual);
+        assert!(inbox.next(&V::Null, std::time::Duration::ZERO).is_null());
     }
     #[test]
     fn median_ties_and_unstable_nodes() {
@@ -559,7 +615,7 @@ mod tests {
         m.start().unwrap();
         let current = deadline(&m);
         f.set("b", &[1]);
-        let tester = Monitor::with_backend(f.clone(), m.ids.clone(), false);
+        let tester = Monitor::with_backend(f.clone(), m.ids.clone(), false, None);
         m.use_measurements(&tester.test_all());
         assert_eq!(deadline(&m), current);
         assert_eq!(m.snapshot()["activeId"], "a");
