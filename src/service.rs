@@ -1,0 +1,794 @@
+//! Single owner of the persisted 0.1.2 profile store. Mutations are serialized,
+//! but the UI can always poll a snapshot while a probe or import is running.
+use crate::{
+    channel,
+    config::{servers, sorted_rules},
+    eligibility::eligible,
+    engine::Engine,
+    monitor::Monitor,
+    now, profiles,
+    traffic::Traffic,
+};
+use serde_json::{json, Value as V};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use uuid::Uuid;
+type R<T> = Result<T, String>;
+fn text(v: &V) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn list(v: &V) -> &[V] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn empty() -> V {
+    json!({"groups":[],"rules":[],"auto":false,"defaultRoute":"vpn","mode":"mixed","selectedId":null})
+}
+fn ids(cfg: &V, restrict: bool) -> Vec<String> {
+    servers(cfg)
+        .filter(|s| !restrict || eligible(s))
+        .map(|s| text(&s["id"]).to_owned())
+        .collect()
+}
+fn public_server(server: &V) -> V {
+    let outbound = &server["outbound"];
+    let default_transport = if outbound["type"] == "hysteria2" {
+        "quic"
+    } else {
+        "tcp"
+    };
+    let transport = outbound["transport"]["type"]
+        .as_str()
+        .unwrap_or(default_transport);
+    let security = if !outbound["tls"]["reality"].is_null() {
+        "Reality"
+    } else if outbound["tls"].is_object() {
+        "TLS"
+    } else {
+        ""
+    };
+    json!({
+        "id": server["id"], "name": server["name"], "protocol": outbound["type"],
+        "transport": transport, "security": security, "eligible": eligible(server)
+    })
+}
+fn public(cfg: &V) -> V {
+    let groups: Vec<_> = list(&cfg["groups"])
+        .iter()
+        .map(|g| {
+            let items: Vec<_> = list(&g["servers"]).iter().map(public_server).collect();
+            json!({
+                "id":g["id"], "title":g["title"], "remote":!text(&g["url"]).is_empty(),
+                "updated":g["updated"], "usage":g["usage"], "skipped":g["skipped"],
+                "extracted":g["extracted"], "servers":items
+            })
+        })
+        .collect();
+    json!({
+        "groups": groups, "rules": cfg["rules"], "defaultRoute": cfg["defaultRoute"],
+        "auto": cfg["auto"], "mode": cfg["mode"], "selectedId": cfg["selectedId"]
+    })
+}
+fn routing_changed(old: &V, fresh: &V) -> bool {
+    let a = list(&old["servers"]);
+    let b = list(&fresh["servers"]);
+    a.len() != b.len()
+        || a.iter()
+            .zip(b)
+            .any(|(x, y)| x["id"] != y["id"] || eligible(x) != eligible(y))
+}
+fn group(input: &str, old: &V) -> R<V> {
+    let remote = input
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    let mut g = if remote {
+        profiles::fetch(input)?
+    } else {
+        profiles::parse(input)?
+    };
+    let gid = old["id"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut seen = HashSet::new();
+    // Match by normalized outbound to retain legacy IDs even if JSON key order changes.
+    let mut items = Vec::new();
+    for mut s in list(&g["servers"]).to_vec() {
+        let hash = format!("{:x}", Sha256::digest(format!("{}{}", gid, s["outbound"])));
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
+        s["id"] = list(&old["servers"])
+            .iter()
+            .find(|prev| prev["outbound"] == s["outbound"])
+            .map(|prev| prev["id"].clone())
+            .unwrap_or_else(|| json!(&hash[..20]));
+        items.push(s);
+    }
+    g["servers"] = V::Array(items);
+    g["id"] = json!(gid);
+    g["updated"] = json!(now());
+    if text(&g["title"]).is_empty() {
+        g["title"] = json!(old["title"]
+            .as_str()
+            .map(String::from)
+            .or_else(|| if remote {
+                url::Url::parse(input).ok()?.host_str().map(String::from)
+            } else {
+                None
+            })
+            .unwrap_or("Мои серверы".into()));
+    }
+    g["url"] = json!(if remote { input } else { "" });
+    Ok(g)
+}
+struct Live {
+    engine: Arc<Engine>,
+    monitor: Arc<Monitor>,
+}
+struct Inner {
+    cfg: V,
+    visible: V,
+    serial: u64,
+    wanted: bool,
+    live: Option<Live>,
+    pending: V,
+    pings: V,
+    logs: Vec<V>,
+    last: V,
+    test: Option<Arc<Monitor>>,
+    test_engine: Option<Arc<Engine>>,
+    test_status: V,
+    test_id: u64,
+    retry: u64,
+    backoff: u64,
+    signal: &'static str,
+    no_nodes: bool,
+}
+impl Inner {
+    fn log(&mut self, s: &str) {
+        self.logs.insert(0, json!({"time":now(),"text":s}));
+        self.logs.truncate(100)
+    }
+    fn cancel_test(&mut self) {
+        self.test_id += 1;
+        if let Some(t) = self.test.take() {
+            t.stop()
+        }
+        if let Some(e) = self.test_engine.take() {
+            e.stop()
+        }
+        self.test_status = V::Null;
+    }
+    fn halt(&mut self) {
+        self.serial += 1;
+        self.retry = 0;
+        self.wanted = false;
+        self.signal = "";
+        self.no_nodes = false;
+        if let Some(l) = self.live.take() {
+            let snap = l.monitor.snapshot();
+            merge(&mut self.pings, &snap["pings"]);
+            l.monitor.stop();
+            l.engine.stop();
+        }
+        self.pending = json!({"phase":"stopped","reason":"Отключено","started":0,"activeId":null});
+    }
+    fn state(&self) -> V {
+        let mut v = self.visible.clone();
+        let snap = self
+            .live
+            .as_ref()
+            .map(|l| l.monitor.snapshot())
+            .unwrap_or_else(|| self.pending.clone());
+        merge(&mut v, &snap);
+        let mut pings = self.pings.clone();
+        merge(&mut pings, &snap["pings"]);
+        v["pings"] = pings;
+        v["test"] = self.test_status.clone();
+        if let Some(t) = &self.test {
+            v["test"]["done"] = t.snapshot()["check"]["done"].clone();
+        }
+        v["wanted"] = json!(self.wanted);
+        v["logs"] = json!(self.logs);
+        if v["auto"] == true && v["activeId"].is_null() {
+            v["selectedId"] = V::Null
+        }
+        v
+    }
+}
+fn merge(to: &mut V, from: &V) {
+    if let Some(map) = from.as_object() {
+        for (k, v) in map {
+            to[k] = v.clone()
+        }
+    }
+}
+
+pub struct Service {
+    file: PathBuf,
+    binary: PathBuf,
+    inner: Mutex<Inner>,
+    commands: Mutex<()>,
+    launch: Mutex<()>,
+    traffic: Mutex<Traffic>,
+}
+impl Service {
+    pub fn load(root: PathBuf) -> R<Arc<Self>> {
+        let file = root.join("private/settings.json");
+        let cfg = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice::<V>(&bytes)
+                .map_err(|_| "Повреждены настройки. Файл сохранён без изменений.")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(),
+            _ => return Err("Нет доступа к настройкам.".into()),
+        };
+        if !cfg["groups"].is_array() || !cfg["rules"].is_array() || !cfg["auto"].is_boolean() {
+            return Err("Неизвестный формат настроек.".into());
+        }
+        let mut i = Inner {
+            visible: public(&cfg),
+            cfg,
+            serial: 0,
+            wanted: false,
+            live: None,
+            pending: V::Null,
+            pings: json!({}),
+            logs: vec![],
+            last: V::Null,
+            test: None,
+            test_engine: None,
+            test_status: V::Null,
+            test_id: 0,
+            retry: 0,
+            backoff: 2000,
+            signal: "",
+            no_nodes: false,
+        };
+        i.halt();
+        i.log("Фоновая служба запущена");
+        Ok(Arc::new(Self {
+            file,
+            binary: root.join("core/sing-box.exe"),
+            inner: Mutex::new(i),
+            commands: Mutex::new(()),
+            launch: Mutex::new(()),
+            traffic: Mutex::new(Traffic::default()),
+        }))
+    }
+    pub fn shutdown(&self) {
+        let mut i = self.inner.lock().unwrap();
+        i.cancel_test();
+        i.halt()
+    }
+    fn fail(&self, serial: u64, reason: &str) {
+        let mut i = self.inner.lock().unwrap();
+        if i.serial != serial {
+            return;
+        }
+        i.halt();
+        i.log(reason);
+        i.wanted = i.cfg["auto"] == true;
+        i.pending = json!({"phase":"offline","reason":reason,"activeId":null,"started":0});
+        if i.wanted {
+            i.retry = now() + i.backoff;
+            i.backoff = (i.backoff * 2).min(60000);
+            i.pending["check"] = json!({"kind":"retry","nextAt":i.retry});
+        }
+    }
+    fn run(self: &Arc<Self>, i: &mut Inner) {
+        let cfg = i.cfg.clone();
+        let auto = cfg["auto"] == true;
+        let allowed = ids(&cfg, auto);
+        if allowed.is_empty() {
+            i.no_nodes = true;
+            i.pending = json!({"phase":"offline","reason":"Нет подходящих зарубежных серверов. Проверьте названия или отключите автоматизацию."});
+            return;
+        }
+        i.serial += 1;
+        i.wanted = true;
+        i.no_nodes = false;
+        i.retry = 0;
+        i.pending = json!({"phase":"starting","reason":"Запускаем VPN"});
+        let serial = i.serial;
+        let svc = self.clone();
+        thread::spawn(move || {
+            let launch = svc.launch.lock().unwrap();
+            if svc.inner.lock().unwrap().serial != serial {
+                return;
+            }
+            let engine = match Engine::start(&svc.binary, &cfg, false, &allowed, || {
+                svc.inner.lock().unwrap().serial != serial
+            }) {
+                Ok(v) => v,
+                Err(e) => return svc.fail(serial, &e),
+            };
+            let selected = allowed
+                .iter()
+                .find(|id| cfg["selectedId"] == id.as_str())
+                .unwrap_or(&allowed[0])
+                .clone();
+            let m = Monitor::new(engine.clone(), allowed, auto);
+            {
+                let mut i = svc.inner.lock().unwrap();
+                if i.serial != serial {
+                    engine.stop();
+                    return;
+                }
+                i.live = Some(Live {
+                    engine,
+                    monitor: m.clone(),
+                });
+            }
+            drop(launch);
+            if let Err(e) = if auto { m.start() } else { m.manual(&selected) } {
+                svc.fail(serial, &e)
+            }
+        });
+    }
+    fn test(self: &Arc<Self>, i: &mut Inner) {
+        if i.test.is_some()
+            || i.test_status["started"].is_number() && i.test_status["finished"].is_null()
+        {
+            return;
+        }
+        let cfg = i.cfg.clone();
+        let all = ids(&cfg, false);
+        let shared = i.live.as_ref().map(|l| l.engine.clone());
+        i.test_id += 1;
+        let id = i.test_id;
+        i.test_status = json!({"started":now(),"total":all.len(),"done":0});
+        let svc = self.clone();
+        thread::spawn(move || {
+            let own = shared.is_none();
+            let engine = match shared.map(Ok).unwrap_or_else(|| {
+                Engine::start(&svc.binary, &cfg, true, &all, || {
+                    svc.inner.lock().unwrap().test_id != id
+                })
+            }) {
+                Ok(v) => v,
+                Err(_) => {
+                    let mut i = svc.inner.lock().unwrap();
+                    if id == i.test_id {
+                        i.test_status["finished"] = json!(now());
+                        i.test_status["error"] = json!("Проверка прервана")
+                    }
+                    return;
+                }
+            };
+            let m = Monitor::new(engine.clone(), all, false);
+            {
+                let mut i = svc.inner.lock().unwrap();
+                if i.test_id != id {
+                    return;
+                }
+                i.test = Some(m.clone());
+                if own {
+                    i.test_engine = Some(engine.clone())
+                }
+            }
+            let results = m.test_all();
+            let mut i = svc.inner.lock().unwrap();
+            if id != i.test_id {
+                return;
+            }
+            if engine.alive() {
+                merge(&mut i.pings, &results);
+                if let Some(l) = &i.live {
+                    l.monitor.use_measurements(&results)
+                }
+            } else {
+                i.test_status["error"] = json!("Проверка прервана")
+            }
+            i.test = None;
+            i.test_engine = None;
+            i.test_status["finished"] = json!(now());
+            i.test_status["done"] = i.test_status["total"].clone();
+            if own {
+                engine.stop()
+            }
+        });
+    }
+    fn commit(self: &Arc<Self>, mut next: V, reload: bool, connect: bool) -> R<()> {
+        let all = ids(&next, false);
+        if all.len() > 256 || list(&next["groups"]).len() > 50 {
+            return Err("Лимит клиента — 256 серверов и 50 групп.".into());
+        }
+        if !all.iter().any(|id| next["selectedId"] == id.as_str()) {
+            next["selectedId"] = json!(all.first())
+        }
+        if reload && !all.is_empty() {
+            Engine::validate(&self.binary, &next)?
+        }
+        channel::atomic(&self.file, &next)?;
+        let mut i = self.inner.lock().unwrap();
+        let resume = i.no_nodes && next["auto"] == true;
+        if reload {
+            i.cancel_test();
+            i.halt();
+            i.pings
+                .as_object_mut()
+                .unwrap()
+                .retain(|id, _| all.contains(id));
+        }
+        i.visible = public(&next);
+        i.cfg = next;
+        if reload && (resume || connect) && !all.is_empty() {
+            self.run(&mut i)
+        }
+        Ok(())
+    }
+    pub fn command(self: &Arc<Self>, cmd: &str, data: V) -> R<V> {
+        if cmd == "state" {
+            return Ok(self.inner.lock().unwrap().state());
+        }
+        if cmd == "analytics" {
+            return Ok(self.traffic.lock().unwrap().snapshot());
+        }
+        let _gate = self
+            .commands
+            .try_lock()
+            .map_err(|_| "Дождитесь завершения операции.")?;
+        let (mut cfg, wanted, active) = {
+            let i = self.inner.lock().unwrap();
+            (i.cfg.clone(), i.wanted, i.state()["activeId"].clone())
+        };
+        let id = text(&data);
+        let auto = cfg["auto"] == true;
+        let first = servers(&cfg).next().is_none();
+        if first && matches!(cmd, "test" | "connect") {
+            return Err("Сначала добавьте сервер.".into());
+        }
+        match cmd {
+            "connect" => {
+                if !wanted {
+                    let mut i = self.inner.lock().unwrap();
+                    self.run(&mut i)
+                }
+            }
+            "stop" => {
+                let mut i = self.inner.lock().unwrap();
+                i.halt();
+                i.log("Отключено вручную")
+            }
+            "test" => self.test(&mut self.inner.lock().unwrap()),
+            "pick" => {
+                let server = servers(&cfg)
+                    .find(|s| s["id"] == id)
+                    .ok_or("Сервер не найден.")?;
+                if auto && !eligible(server) {
+                    return Err("Сервер исключён из автоматизации.".into());
+                }
+                if wanted {
+                    let m = self
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .live
+                        .as_ref()
+                        .map(|l| l.monitor.clone())
+                        .ok_or("Идёт выбор сервера.")?;
+                    if matches!(text(&m.snapshot()["phase"]), "testing" | "switching") {
+                        return Err("Идёт выбор сервера.".into());
+                    }
+                    m.manual(id)?;
+                }
+                cfg["selectedId"] = data;
+                self.commit(cfg, false, wanted)?;
+            }
+            "options" => {
+                if !matches!(text(&data["mode"]), "mixed" | "vpn" | "direct")
+                    || !matches!(text(&data["defaultRoute"]), "vpn" | "direct")
+                    || !data["auto"].is_boolean()
+                {
+                    return Err("Неверные параметры подключения.".into());
+                }
+                for key in ["mode", "auto", "defaultRoute"] {
+                    cfg[key] = data[key].clone()
+                }
+                cfg["rules"] = sorted_rules(&data["rules"])?;
+                if cfg["auto"] == false && active.is_string() {
+                    cfg["selectedId"] = active
+                }
+                self.commit(cfg, true, wanted || !auto && data["auto"] == true)?;
+                self.inner.lock().unwrap().log("Настройки сохранены");
+            }
+            "import" => {
+                let input = id.trim();
+                if list(&cfg["groups"])
+                    .iter()
+                    .any(|g| g["url"] == input && !input.is_empty())
+                {
+                    return Err("Подписка уже добавлена.".into());
+                }
+                let g = group(input, &V::Null)?;
+                let n = list(&g["servers"]).len();
+                cfg["groups"].as_array_mut().unwrap().push(g);
+                self.commit(cfg, true, wanted || first && auto)?;
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .log(&format!("Добавлено серверов · {n}"));
+            }
+            "delete" | "refresh" => {
+                let gs = cfg["groups"].as_array_mut().unwrap();
+                let pos = gs
+                    .iter()
+                    .position(|g| g["id"] == id)
+                    .ok_or("Группа не найдена.")?;
+                if cmd == "delete" {
+                    gs.remove(pos);
+                    self.commit(cfg, true, wanted)?;
+                    self.inner.lock().unwrap().log("Группа удалена")
+                } else {
+                    let old = &gs[pos];
+                    let url = text(&old["url"]);
+                    if url.is_empty() {
+                        return Err("У группы нет ссылки подписки.".into());
+                    }
+                    let fresh = group(url, old)?;
+                    let changed = routing_changed(old, &fresh);
+                    gs[pos] = fresh;
+                    self.commit(cfg, changed, wanted)?;
+                    self.inner.lock().unwrap().log("Подписка обновлена")
+                }
+            }
+            _ => return Err("Неизвестная команда.".into()),
+        }
+        Ok(self.inner.lock().unwrap().state())
+    }
+    pub fn boot(self: &Arc<Self>) {
+        {
+            let mut i = self.inner.lock().unwrap();
+            if i.cfg["auto"] == true && !list(&i.cfg["groups"]).is_empty() {
+                self.run(&mut i)
+            }
+        }
+        let svc = self.clone();
+        thread::spawn(move || loop {
+            svc.observe();
+            thread::sleep(Duration::from_millis(250));
+        });
+        let svc = self.clone();
+        thread::spawn(move || loop {
+            svc.sample();
+            thread::sleep(Duration::from_secs(2));
+        });
+        let svc = self.clone();
+        thread::spawn(move || {
+            let mut attempts = HashMap::<String, u64>::new();
+            loop {
+                thread::sleep(Duration::from_secs(60));
+                if svc.commands.try_lock().is_err() {
+                    continue;
+                }
+                let due = {
+                    let i = svc.inner.lock().unwrap();
+                    if matches!(
+                        text(&i.state()["phase"]),
+                        "testing" | "starting" | "switching"
+                    ) {
+                        continue;
+                    }
+                    list(&i.cfg["groups"])
+                        .iter()
+                        .find(|g| {
+                            !text(&g["url"]).is_empty()
+                                && now().saturating_sub(g["updated"].as_u64().unwrap_or_default())
+                                    >= 3600000
+                                && now().saturating_sub(*attempts.get(text(&g["id"])).unwrap_or(&0))
+                                    >= 300000
+                        })
+                        .map(|g| text(&g["id"]).to_owned())
+                };
+                if let Some(id) = due {
+                    attempts.insert(id.clone(), now());
+                    if svc.command("refresh", json!(id)).is_err() {
+                        svc.inner
+                            .lock()
+                            .unwrap()
+                            .log("Не удалось обновить подписку")
+                    }
+                }
+            }
+        });
+    }
+    fn observe(self: &Arc<Self>) {
+        let mut i = self.inner.lock().unwrap();
+        if i.retry > 0 && now() >= i.retry && i.wanted {
+            self.run(&mut i)
+        }
+        let marker = i.live.as_ref().and_then(|l| {
+            let s = l.monitor.snapshot();
+            if i.cfg["mode"] == "direct" || s["phase"] == "offline" {
+                None
+            } else {
+                s["activeId"].as_str().map(String::from)
+            }
+        });
+        let prev = i.last.clone();
+        if json!(marker) != prev {
+            let name = marker
+                .as_ref()
+                .and_then(|id| servers(&i.cfg).find(|s| s["id"] == id.as_str()))
+                .map(|s| text(&s["name"]).to_string());
+            if let Some(n) = &name {
+                i.log(&format!("Подключено · {n}"));
+                i.backoff = 2000
+            } else if i.wanted {
+                i.log("Соединение прервано")
+            }
+            i.last = json!(marker);
+            self.traffic.lock().unwrap().mark(name);
+        }
+        let serial = i.serial;
+        let mut source = std::mem::take(&mut i.signal);
+        if let Some(l) = &i.live {
+            let monitor = l.monitor.clone();
+            let engine = l.engine.clone();
+            if source.is_empty() && engine.take_incident() && i.cfg["mode"] != "direct" {
+                source = "dial"
+            }
+            drop(i);
+            if !engine.alive() {
+                self.fail(serial, "Ядро неожиданно остановилось.");
+                return;
+            }
+            monitor.tick(source);
+        }
+    }
+    fn sample(&self) {
+        let (cfg, engine, serial, active) = {
+            let i = self.inner.lock().unwrap();
+            (
+                json!({"mode":i.cfg["mode"],"defaultRoute":i.cfg["defaultRoute"],"rules":i.cfg["rules"]}),
+                i.live.as_ref().map(|l| l.engine.clone()),
+                i.serial,
+                i.last.clone(),
+            )
+        };
+        let info = engine
+            .as_ref()
+            .filter(|_| cfg["mode"] != "direct")
+            .and_then(|e| e.connections().ok());
+        let session = if engine.is_some() { serial } else { 0 };
+        let signal =
+            self.traffic
+                .lock()
+                .unwrap()
+                .sample(&cfg, info.as_ref(), session, active.as_str());
+        if let Some(source) = signal {
+            let mut i = self.inner.lock().unwrap();
+            if i.serial == serial {
+                i.signal = source
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn read_actual_v012_store_and_refresh_without_losing_selection() {
+        // Generated offline by the v0.1.2 service with two synthetic Trojan links.
+        let saved = include_bytes!("../tests/fixtures/settings-012.json");
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(dir.join("private")).unwrap();
+        let file = dir.join("private/settings.json");
+        fs::write(&file, saved).unwrap();
+        let svc = Service::load(dir.clone()).unwrap();
+        let cfg: V = serde_json::from_slice(saved).unwrap();
+        let state = svc.command("state", V::Null).unwrap();
+        for key in ["rules", "selectedId", "mode", "auto", "defaultRoute"] {
+            assert_eq!(cfg[key], state[key])
+        }
+        let old = &cfg["groups"][0];
+        let fresh = group(
+            "trojan://fake@proxy.example:443#Latvia\ntrojan://test@example.invalid:443#Kazakhstan",
+            old,
+        )
+        .unwrap();
+        assert_eq!(fresh["servers"][1]["id"], cfg["selectedId"]);
+        assert!(!routing_changed(old, &fresh));
+        assert_eq!(ids(&cfg, true), vec![text(&old["servers"][0]["id"])]);
+        if let Some(binary) = std::env::var_os("SING_BOX") {
+            Engine::validate(std::path::Path::new(&binary), &cfg).unwrap();
+        }
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        fs::write(&file, b"{").unwrap();
+        assert!(Service::load(dir.clone()).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"{");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn legacy_migration_and_credential_redaction() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(dir.join("private")).unwrap();
+        let file = dir.join("private/settings.json");
+        let mut old = empty();
+        old["rules"] = json!([{"kind":"folder","path":"C:\\Apps","action":"direct"}]);
+        old["groups"] = json!([{"title":"Test","id":"one","url":"https://provider.invalid/key","servers":[{"name":"Germany","id":"node","outbound":{"type":"trojan","password":"hidden","server":"node.invalid","server_port":443}}]}]);
+        old["selectedId"] = json!("node");
+        channel::atomic(&file, &old).unwrap();
+        let svc = Service::load(dir.clone()).unwrap();
+        let v = svc.command("state", V::Null).unwrap();
+        for key in ["rules", "selectedId", "mode", "auto", "defaultRoute"] {
+            assert_eq!(old[key], v[key])
+        }
+        assert!(!v.to_string().contains("hidden"));
+        assert!(!v.to_string().contains("invalid"));
+        assert_eq!(v["groups"][0]["servers"][0]["eligible"], true);
+        assert!(svc.command("pick", json!("absent")).is_err());
+        assert_eq!(
+            serde_json::from_slice::<V>(&fs::read(&file).unwrap()).unwrap(),
+            old
+        );
+        svc.command("delete", json!("one")).unwrap();
+        assert!(list(
+            &Service::load(dir.clone())
+                .unwrap()
+                .command("state", V::Null)
+                .unwrap()["groups"]
+        )
+        .is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn refreshing_labels_does_not_restart_the_tunnel() {
+        let old = group("trojan://fake@proxy.example:443#Latvia", &V::Null).unwrap();
+        let new = group("trojan://fake@proxy.example:443#Germany", &old).unwrap();
+        assert!(!routing_changed(&old, &new));
+        let banned = group("trojan://fake@proxy.example:443#Kazakhstan", &old).unwrap();
+        assert!(routing_changed(&old, &banned));
+        let moved = group("trojan://fake@other.example:443#Germany", &old).unwrap();
+        assert!(routing_changed(&old, &moved));
+    }
+    #[test]
+    fn real_core_validates_import_and_saved_rules() {
+        let Some(binary) = std::env::var_os("SING_BOX") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::create_dir(root.join("core")).unwrap();
+        let exe = root.join("core/sing-box.exe");
+        fs::hard_link(&binary, &exe)
+            .or_else(|_| fs::copy(&binary, &exe).map(|_| ()))
+            .unwrap();
+        let svc = Service::load(root.clone()).unwrap();
+        let state = svc
+            .command("import", json!("trojan://fake@proxy.example:443#Latvia"))
+            .unwrap();
+        assert_eq!(state["phase"], "stopped");
+        assert_eq!(state["selectedId"], state["groups"][0]["servers"][0]["id"]);
+        let rules = json!([{"kind":"folder","path":"C:/Apps","action":"direct"}]);
+        let state = svc
+            .command(
+                "options",
+                json!({"mode":"mixed","auto":false,"defaultRoute":"vpn","rules":rules}),
+            )
+            .unwrap();
+        assert!(svc.command("import", json!("invalid")).is_err());
+        let after = Service::load(root.clone())
+            .unwrap()
+            .command("state", V::Null)
+            .unwrap();
+        for key in ["groups", "rules", "selectedId"] {
+            assert_eq!(state[key], after[key])
+        }
+        assert!(!after.to_string().contains("fake"));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn import_retains_ids() {
+        let s = "trojan://fake@proxy.example:443#Latvia";
+        let mut old = group(s, &V::Null).unwrap();
+        old["servers"][0]["id"] = json!("legacy");
+        assert_eq!(group(s, &old).unwrap()["servers"][0]["id"], "legacy");
+    }
+}

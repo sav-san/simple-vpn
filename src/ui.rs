@@ -1,0 +1,864 @@
+//! Native immediate-mode view of the public service snapshot. The GUI never
+//! receives outbound credentials or subscription URLs from saved profiles.
+#[cfg(windows)]
+use eframe::egui;
+use egui::*;
+use serde_json::{json, Value as V};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+mod charts;
+mod dial;
+mod forms;
+mod icons;
+use icons::icon;
+type SendAction<'a> = dyn FnMut(&str, V) + 'a;
+
+fn s(v: &V) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn list(v: &V) -> &[V] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn ms(v: &V) -> i64 {
+    v.as_i64().unwrap_or_default()
+}
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+fn date(t: i64, format: &str) -> String {
+    chrono::DateTime::from_timestamp_millis(t)
+        .map(|d| d.with_timezone(&chrono::Local).format(format).to_string())
+        .unwrap_or_default()
+}
+fn flagless(n: &str) -> String {
+    n.chars()
+        .filter(|c| !('\u{1f1e6}'..='\u{1f1ff}').contains(c))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+fn all(state: &V) -> impl Iterator<Item = &V> {
+    list(&state["groups"])
+        .iter()
+        .flat_map(|g| list(&g["servers"]))
+}
+fn selected(state: &V) -> &str {
+    state["activeId"]
+        .as_str()
+        .unwrap_or_else(|| s(&state["selectedId"]))
+}
+fn settings(v: &V, key: &str, value: V) -> V {
+    let mut options = json!({"auto":v["auto"],"mode":v["mode"],"defaultRoute":v["defaultRoute"],"rules":v["rules"]});
+    options[key] = value;
+    options
+}
+fn bounds(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+fn band(ui: &mut egui::Ui, h: f32) -> Rect {
+    ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover())
+        .0
+}
+fn click(ui: &mut egui::Ui, r: Rect) -> Response {
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    ui.interact(r, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+fn label(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, col: Color32) {
+    p.text(at, align, text, FontId::proportional(size), col);
+}
+fn left(p: &Painter, at: Pos2, text: &str, size: f32, col: Color32) {
+    label(p, at, Align2::LEFT_CENTER, text, size, col)
+}
+fn limited(p: &Painter, r: Rect, text: &str, size: f32, col: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.replace(['\n', '\r'], " "),
+        FontId::proportional(size),
+        col,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width().max(1.0));
+    let g = p.layout_job(job);
+    p.galley(r.left_center() - vec2(0., g.size().y * 0.5), g, col);
+}
+fn outline(p: &Painter, r: Rect, radius: u8, col: Color32) {
+    p.rect_stroke(r, radius, Stroke::new(1., col), StrokeKind::Inside);
+}
+fn flag(p: &Painter, name: &str, at: Pos2, size: f32, t: Theme) {
+    if let Some(texture) = crate::flags::flag(p.ctx(), name) {
+        p.image(
+            texture,
+            Rect::from_center_size(at, Vec2::splat(size)),
+            bounds(0., 0., 1., 1.),
+            Color32::WHITE,
+        );
+    } else {
+        p.circle_filled(at, size * 0.5, t.edge);
+        icon(p, "servers", at, size * 0.8, t.text);
+    }
+}
+fn glyph_button(ui: &mut egui::Ui, r: Rect, glyph: &str, hint: &str, t: Theme) -> bool {
+    let resp = click(ui, r).on_hover_text(hint);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(r, 5, t.selected);
+    }
+    icon(
+        p,
+        glyph,
+        r.center(),
+        18.,
+        if resp.hovered() { t.text } else { t.muted },
+    );
+    resp.clicked()
+}
+#[derive(Clone, Copy)]
+struct Theme {
+    light: bool,
+    base: Color32,
+    bar: Color32,
+    row: Color32,
+    hover: Color32,
+    selected: Color32,
+    line: Color32,
+    edge: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    contrast: Color32,
+    danger: Color32,
+    green: Color32,
+}
+impl Theme {
+    fn new(light: bool) -> Self {
+        let g = |d, l| Color32::from_gray(if light { l } else { d });
+        Self {
+            light,
+            base: g(16, 250),
+            bar: g(11, 244),
+            row: g(23, 255),
+            hover: g(35, 241),
+            selected: g(48, 226),
+            line: g(41, 221),
+            edge: g(65, 189),
+            text: g(246, 18),
+            muted: g(170, 97),
+            accent: g(242, 25),
+            contrast: g(18, 255),
+            danger: if light {
+                Color32::from_rgb(181, 41, 70)
+            } else {
+                Color32::from_rgb(255, 152, 152)
+            },
+            green: if light {
+                Color32::from_rgb(0, 113, 73)
+            } else {
+                Color32::from_rgb(137, 225, 181)
+            },
+        }
+    }
+    fn gray(&self, d: u8, l: u8) -> Color32 {
+        Color32::from_gray(if self.light { l } else { d })
+    }
+}
+const NAV: [(&str, &str); 8] = [
+    ("expand", "Меню"),
+    ("add", "Добавить"),
+    ("servers", "Серверы"),
+    ("settings", "Настройки"),
+    ("auto", "Автоматизация"),
+    ("analytics", "Аналитика"),
+    ("logs", "Журнал"),
+    ("about", "О приложении"),
+];
+
+fn theme_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| {
+        std::path::PathBuf::from(dir)
+            .join("SimpleVPN")
+            .join("light")
+    })
+}
+#[derive(Default)]
+pub struct Ui {
+    logo: Option<egui::TextureHandle>,
+    page: &'static str,
+    expanded: bool,
+    light: bool,
+    initialized: bool,
+    sorted: bool,
+    query: String,
+    folded: HashSet<String>,
+    dialog: &'static str,
+    target: String,
+    editor: String,
+    route: String,
+    processes: V,
+    message: String,
+    toast: Option<(Instant, String)>,
+    pending: bool,
+    autofocus: bool,
+    range: usize,
+    vpn_rate: bool,
+}
+impl Ui {
+    pub fn analytics_open(&self) -> bool {
+        self.page == "analytics"
+    }
+    fn open(&mut self, dialog: &'static str) {
+        self.dialog = dialog;
+        self.editor.clear();
+        self.message.clear();
+        self.autofocus = true;
+    }
+    fn notify(&mut self, text: impl Into<String>) {
+        self.toast = Some((Instant::now(), text.into()));
+    }
+    pub fn receive(&mut self, cmd: &str, data: V) {
+        match cmd {
+            "error" => {
+                self.pending = false;
+                if self.dialog.is_empty() {
+                    self.notify(s(&data))
+                } else {
+                    self.message = s(&data).to_owned()
+                }
+            }
+            "paste" | "qr" if self.dialog == "add" && data.is_string() => {
+                self.editor = s(&data).to_owned()
+            }
+            "pickPath" if matches!(self.dialog, "folder" | "file") && data.is_string() => {
+                self.editor = s(&data).to_owned()
+            }
+            "processes" if self.dialog == "processes" => self.processes = data,
+            "import-url" if self.dialog.is_empty() => {
+                self.open("add");
+                self.editor = s(&data).to_owned();
+            }
+            "import" | "refresh" | "delete" | "options" => {
+                self.pending = false;
+                self.open("");
+                if cmd == "import" {
+                    self.page = "servers";
+                    self.query.clear();
+                    if let Some(g) = list(&data["groups"]).last() {
+                        self.notify(format!(
+                            "Добавлено серверов · {}",
+                            list(&g["servers"]).len()
+                        ));
+                        if ms(&g["extracted"]) > 0 || ms(&g["skipped"]) > 0 {
+                            self.target = s(&g["id"]).to_owned();
+                            self.open("summary");
+                        }
+                    } else {
+                        self.notify("Серверы добавлены")
+                    }
+                }
+                if cmd == "refresh" {
+                    self.notify("Подписка обновлена");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn render(&mut self, ctx: &Context, state: &V, analytics: &V, send: &mut SendAction<'_>) {
+        if !self.initialized {
+            self.initialized = true;
+            if let Ok(ico) = image::load_from_memory_with_format(
+                include_bytes!("../app.ico"),
+                image::ImageFormat::Ico,
+            ) {
+                let icon = ico.thumbnail(32, 32).to_rgba8();
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width() as usize, icon.height() as usize],
+                    icon.as_raw(),
+                );
+                self.logo =
+                    Some(ctx.load_texture("SimpleVPN", image, egui::TextureOptions::LINEAR));
+            }
+            self.light = theme_path()
+                .and_then(|path| std::fs::read(path).ok())
+                .is_some_and(|v| v == b"1");
+            self.page = "servers";
+            self.range = 5;
+        }
+        let t = Theme::new(self.light);
+        if ctx.style().visuals.dark_mode == self.light {
+            ctx.set_visuals(if self.light {
+                Visuals::light()
+            } else {
+                Visuals::dark()
+            });
+        }
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(t.base))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.visuals_mut().override_text_color = Some(t.text);
+                ui.visuals_mut().panel_fill = t.base;
+                ui.visuals_mut().extreme_bg_color = t.row;
+                ui.visuals_mut().selection.bg_fill = t.edge;
+                ui.visuals_mut().selection.stroke = Stroke::new(1., t.text);
+                ui.visuals_mut().widgets.inactive.bg_fill = t.selected;
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = t.selected;
+                ui.visuals_mut().widgets.hovered.weak_bg_fill = t.hover;
+                ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1., t.edge);
+                let area = ui.max_rect();
+                let w = area.width();
+                let h = area.height();
+                let divider = (w * 0.534).round();
+                self.header(ui, t, w, h, send);
+                let mut right = ui.new_child(UiBuilder::new().id_salt("right").max_rect(bounds(
+                    divider,
+                    30.,
+                    w - divider,
+                    h - 30.,
+                )));
+                self.right(&mut right, state, t, send);
+                let r = bounds(87., 46., divider - 113., h - 62.);
+                let mut main = ui.new_child(UiBuilder::new().max_rect(r).id_salt(self.page));
+                main.set_clip_rect(r.expand(1.));
+                if self.expanded {
+                    main.disable();
+                }
+                let title = NAV
+                    .iter()
+                    .find(|(k, _)| *k == self.page)
+                    .map(|(_, v)| *v)
+                    .unwrap_or("");
+                let heading = band(&mut main, 38.);
+                left(main.painter(), heading.left_center(), title, 24., t.text);
+                if self.analytics_open() {
+                    self.period_picker(&mut main, heading, t);
+                }
+                main.add_space(10.);
+                if self.page == "servers" {
+                    self.servers(&mut main, state, t, send);
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt(self.page)
+                        .auto_shrink([false, false])
+                        .show(&mut main, |u| {
+                            u.set_width((r.width() - 6.).max(200.));
+                            if self.analytics_open() {
+                                self.analytics(u, analytics, t)
+                            } else {
+                                self.settings_page(u, state, t, send)
+                            }
+                        });
+                }
+                self.navigation(ui, h, t);
+                if let Some((when, msg)) = &self.toast {
+                    if when.elapsed().as_millis() < 4500 && self.dialog.is_empty() {
+                        let g = ui.painter().layout(
+                            msg.clone(),
+                            FontId::proportional(14.),
+                            t.text,
+                            w - 160.,
+                        );
+                        let r = Rect::from_center_size(
+                            pos2(w * 0.5, h - 33. - g.size().y * 0.5),
+                            g.size() + vec2(36., 24.),
+                        );
+                        ui.painter().rect_filled(r, 8, t.selected);
+                        outline(ui.painter(), r, 8, t.edge);
+                        ui.painter().galley(r.min + vec2(18., 12.), g, t.text);
+                        ctx.request_repaint_after(Duration::from_millis(500));
+                    } else {
+                        self.toast = None
+                    }
+                }
+            });
+        if !self.dialog.is_empty() {
+            self.draw_modal(ctx, state, t, send);
+        }
+    }
+    fn header(&self, ui: &mut egui::Ui, t: Theme, w: f32, h: f32, send: &mut SendAction<'_>) {
+        let p = ui.painter().clone();
+        p.rect_filled(bounds(0., 0., w, 30.), 0, t.gray(13, 238));
+        p.hline(0.0..=w, 29.5, Stroke::new(1., t.line));
+        if let Some(logo) = &self.logo {
+            p.image(
+                logo.id(),
+                bounds(5., 7., 16., 16.),
+                bounds(0., 0., 1., 1.),
+                Color32::WHITE,
+            );
+        }
+        left(
+            &p,
+            pos2(27., 15.),
+            concat!("SimpleVPN ", env!("CARGO_PKG_VERSION")),
+            12.,
+            t.muted,
+        );
+        let drag = ui.interact(
+            bounds(4., 4., w - 142., 26.),
+            ui.id().with("drag"),
+            Sense::click_and_drag(),
+        );
+        if drag.double_clicked() {
+            send("max", V::Null)
+        }
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag)
+        }
+        for (i, key) in ["hide", "max", "min"].iter().enumerate() {
+            let r = bounds(w - 46. * (i + 1) as f32, 0., 46., 30.);
+            let b = click(ui, r);
+            let close = i == 0 && b.hovered();
+            if b.hovered() {
+                p.rect_filled(
+                    r,
+                    0,
+                    if close {
+                        Color32::from_rgb(190, 48, 68)
+                    } else {
+                        t.hover
+                    },
+                );
+            }
+            icon(
+                &p,
+                key,
+                r.center(),
+                15.,
+                if close { Color32::WHITE } else { t.muted },
+            );
+            if b.clicked() {
+                send(key, V::Null);
+            }
+        }
+        if !ui.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            use egui::ResizeDirection::*;
+            for (i, (r, d, c)) in [
+                (
+                    bounds(0., 5., 4., h - 10.),
+                    West,
+                    CursorIcon::ResizeHorizontal,
+                ),
+                (
+                    bounds(w - 4., 5., 4., h - 10.),
+                    East,
+                    CursorIcon::ResizeHorizontal,
+                ),
+                (
+                    bounds(5., 0., w - 10., 4.),
+                    North,
+                    CursorIcon::ResizeVertical,
+                ),
+                (
+                    bounds(5., h - 4., w - 10., 4.),
+                    South,
+                    CursorIcon::ResizeVertical,
+                ),
+                (bounds(0., 0., 6., 6.), NorthWest, CursorIcon::ResizeNwSe),
+                (
+                    bounds(w - 6., h - 6., 6., 6.),
+                    SouthEast,
+                    CursorIcon::ResizeNwSe,
+                ),
+                (
+                    bounds(w - 6., 0., 6., 6.),
+                    NorthEast,
+                    CursorIcon::ResizeNeSw,
+                ),
+                (
+                    bounds(0., h - 6., 6., 6.),
+                    SouthWest,
+                    CursorIcon::ResizeNeSw,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if ui
+                    .interact(r, ui.id().with(("resize", i)), Sense::drag())
+                    .on_hover_cursor(c)
+                    .drag_started()
+                {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(d));
+                }
+            }
+        }
+    }
+    fn navigation(&mut self, ui: &mut egui::Ui, h: f32, t: Theme) {
+        let w = if self.expanded { 208. } else { 65. };
+        if self.expanded
+            && ui.input(|i| {
+                i.pointer.any_pressed() && i.pointer.latest_pos().is_some_and(|p| p.x > w)
+            })
+        {
+            self.expanded = false
+        }
+        let p = ui.painter().clone();
+        p.rect_filled(bounds(0., 30., w, h - 30.), 0, t.bar);
+        p.vline(w - 0.5, 30.0..=h, Stroke::new(1., t.line));
+        for (i, (key, text)) in NAV.iter().copied().enumerate() {
+            let r = bounds(
+                8.,
+                if key == "about" {
+                    h - 46.
+                } else {
+                    34. + i as f32 * 45.
+                },
+                w - 17.,
+                40.,
+            );
+            let mut b = click(ui, r);
+            if !self.expanded {
+                b = b.on_hover_text(text);
+            }
+            let active = self.page == key;
+            if active || b.hovered() {
+                p.rect_filled(r, 5, t.gray(38, 221));
+            }
+            if active {
+                p.rect_filled(bounds(8., r.center().y - 8., 3., 16.), 2, t.accent);
+            }
+            let color = if active || b.hovered() {
+                t.text
+            } else {
+                t.muted
+            };
+            icon(
+                &p,
+                if key == "expand" && self.expanded {
+                    "collapse"
+                } else {
+                    key
+                },
+                pos2(32., r.center().y),
+                if i == 7 { 18. } else { 21. },
+                color,
+            );
+            if self.expanded {
+                left(&p, pos2(58., r.center().y), text, 14., color);
+            }
+            if b.clicked() {
+                if key == "expand" {
+                    self.expanded = !self.expanded;
+                } else {
+                    self.expanded = false;
+                    if key == "add" {
+                        self.open("add");
+                    } else {
+                        self.page = key;
+                    }
+                }
+            }
+        }
+    }
+    fn servers(&mut self, ui: &mut egui::Ui, state: &V, t: Theme, send: &mut SendAction<'_>) {
+        let tools = band(ui, 40.);
+        let search = Rect::from_min_max(tools.min, tools.max - vec2(33., 0.));
+        ui.painter().rect_filled(search, 7, t.row);
+        let edit = ui.put(
+            Rect::from_min_max(search.min + vec2(12., 9.), search.max - vec2(37., 9.)),
+            TextEdit::singleline(&mut self.query)
+                .frame(false)
+                .desired_width(f32::INFINITY)
+                .font(FontId::proportional(14.))
+                .hint_text(RichText::new("Введите текст для поиска").color(t.muted)),
+        );
+        outline(
+            ui.painter(),
+            search,
+            7,
+            if edit.has_focus() { t.muted } else { t.edge },
+        );
+        icon(
+            ui.painter(),
+            "search",
+            search.right_center() - vec2(20., 0.),
+            18.,
+            t.muted,
+        );
+        if glyph_button(
+            ui,
+            Rect::from_center_size(tools.right_center() - vec2(13., 0.), vec2(26., 34.)),
+            "more",
+            "Действия с серверами",
+            t,
+        ) {
+            self.open("menu");
+        }
+        ui.add_space(20.);
+        let groups = list(&state["groups"]);
+        if groups.is_empty() {
+            let r = ui.available_rect_before_wrap();
+            let c = r.center();
+            icon(ui.painter(), "servers", c - vec2(0., 78.), 44., t.muted);
+            label(
+                ui.painter(),
+                c - vec2(0., 31.),
+                Align2::CENTER_CENTER,
+                "Добавьте первый сервер",
+                17.,
+                t.text,
+            );
+            let g = ui.painter().layout(
+                "Вставьте ссылку на подписку или откройте QR-код с настройками.".into(),
+                FontId::proportional(13.),
+                t.muted,
+                r.width() - 20.,
+            );
+            ui.painter()
+                .galley(c - vec2(g.size().x / 2., 5.), g, t.muted);
+            if forms::button(
+                ui,
+                Rect::from_center_size(c + vec2(0., 65.), vec2(186., 36.)),
+                "Добавить сервер",
+                "add",
+                "primary",
+                t,
+            ) {
+                self.open("add");
+            }
+            return;
+        }
+        let q = self.query.to_lowercase();
+        let q = q.trim();
+        let width = tools.width();
+        ScrollArea::vertical()
+            .id_salt("server-list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(width);
+                let mut found = false;
+                for g in groups {
+                    let id = s(&g["id"]);
+                    let mut servers: Vec<_> = list(&g["servers"])
+                        .iter()
+                        .filter(|v| {
+                            q.is_empty()
+                                || format!(
+                                    "{} {} {} {} {}",
+                                    s(&v["name"]),
+                                    s(&v["protocol"]),
+                                    s(&v["transport"]),
+                                    s(&v["security"]),
+                                    s(&g["title"])
+                                )
+                                .to_lowercase()
+                                .contains(q)
+                        })
+                        .collect();
+                    if servers.is_empty() {
+                        continue;
+                    }
+                    if self.sorted {
+                        servers.sort_by_key(|v| {
+                            state["pings"][s(&v["id"])].as_u64().unwrap_or(u64::MAX)
+                        });
+                    }
+                    if found {
+                        ui.add_space(9.);
+                    }
+                    found = true;
+                    let closed = q.is_empty() && self.folded.contains(id);
+                    let header = band(ui, 52.);
+                    let remote = g["remote"] == true;
+                    let p = ui.painter().clone();
+                    p.rect_filled(
+                        header,
+                        CornerRadius {
+                            nw: 10,
+                            ne: 10,
+                            sw: 0,
+                            se: 0,
+                        },
+                        t.hover,
+                    );
+                    let fold = Rect::from_min_max(
+                        header.min,
+                        header.max - vec2(if remote { 70. } else { 40. }, 0.),
+                    );
+                    let b = click(ui, fold);
+                    if b.clicked() && !self.folded.remove(id) {
+                        self.folded.insert(id.to_owned());
+                    }
+                    icon(
+                        &p,
+                        if closed { "next" } else { "down" },
+                        header.left_center() + vec2(16., 0.),
+                        16.,
+                        t.text,
+                    );
+                    let title = Rect::from_min_max(
+                        header.min + vec2(34., 7.),
+                        fold.right_top() + vec2(0., 27.),
+                    );
+                    limited(&p, title, s(&g["title"]), 14., t.text);
+                    let mut detail = date(ms(&g["updated"]), "%d.%m.%Y, %H:%M");
+                    if remote {
+                        detail.push_str(" | Автообновление раз в час")
+                    } else {
+                        detail.push_str(&format!(" · {}", servers.len()));
+                    }
+                    limited(&p, title.translate(vec2(0., 20.)), &detail, 11., t.muted);
+                    if remote
+                        && glyph_button(
+                            ui,
+                            Rect::from_center_size(
+                                header.right_center() - vec2(53., 0.),
+                                vec2(28., 32.),
+                            ),
+                            "refresh",
+                            "Обновить подписку",
+                            t,
+                        )
+                    {
+                        self.notify("Получаем подписку…");
+                        send("refresh", g["id"].clone());
+                    }
+                    if glyph_button(
+                        ui,
+                        Rect::from_center_size(
+                            header.right_center() - vec2(23., 0.),
+                            vec2(28., 32.),
+                        ),
+                        "more",
+                        "О группе",
+                        t,
+                    ) {
+                        self.target = id.to_string();
+                        self.open("group");
+                    }
+                    if closed {
+                        continue;
+                    }
+                    let u = &g["usage"];
+                    if let Some(total) = u["total"].as_f64().filter(|n| *n > 0.) {
+                        let used = u["upload"].as_f64().unwrap_or_default()
+                            + u["download"].as_f64().unwrap_or_default();
+                        let row = band(ui, 31.);
+                        p.rect_filled(row, 0, t.gray(32, 237));
+                        icon(&p, "about", row.left_center() + vec2(20., 0.), 16., t.text);
+                        let end = ms(&u["expire"]);
+                        let meter = Rect::from_min_max(
+                            row.min + vec2(40., 7.),
+                            row.max - vec2(if end > 0 { 97. } else { 12. }, 7.),
+                        );
+                        let fill = meter.width() * (used / total).clamp(0., 1.) as f32;
+                        if fill > 0. {
+                            p.rect_filled(
+                                Rect::from_min_size(meter.min, vec2(fill, meter.height())),
+                                4,
+                                t.gray(85, 197),
+                            );
+                        }
+                        outline(&p, meter, 5, t.edge);
+                        let gb = |n: f64| {
+                            format!("{:.1}", n / 1073741824.)
+                                .trim_end_matches(".0")
+                                .replace('.', ",")
+                        };
+                        label(
+                            &p,
+                            meter.center(),
+                            Align2::CENTER_CENTER,
+                            &format!("{} ГБ / {} ГБ", gb(used), gb(total)),
+                            11.,
+                            t.text,
+                        );
+                        if end > 0 {
+                            label(
+                                &p,
+                                row.right_center() - vec2(12., 0.),
+                                Align2::RIGHT_CENTER,
+                                &format!("До {}", date(end.saturating_mul(1000), "%d.%m.%Y")),
+                                11.,
+                                t.text,
+                            );
+                        }
+                    }
+                    for (i, v) in servers.iter().enumerate() {
+                        let r = band(ui, 48.);
+                        let b = click(ui, r);
+                        if !ui.is_rect_visible(r) {
+                            continue;
+                        }
+                        let key = s(&v["id"]);
+                        let chosen = selected(state) == key;
+                        let excluded = state["auto"] == true && v["eligible"] == false;
+                        p.rect_filled(
+                            r,
+                            0,
+                            if chosen {
+                                t.selected
+                            } else if b.hovered() {
+                                t.hover
+                            } else if i % 2 == 1 {
+                                t.gray(26, 252)
+                            } else {
+                                t.row
+                            },
+                        );
+                        p.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1., t.line));
+                        if chosen {
+                            p.rect_filled(bounds(r.left() + 1., r.top(), 3., 47.), 2, t.accent);
+                        }
+                        let name = s(&v["name"]);
+                        flag(&p, name, r.left_center() + vec2(23., 0.), 20., t);
+                        let title = Rect::from_min_max(
+                            r.min + vec2(45., 4.),
+                            r.right_top() + vec2(-98., 24.),
+                        );
+                        limited(&p, title, &flagless(name), 14., t.text);
+                        let info = ["protocol", "transport", "security"]
+                            .map(|k| s(&v[k]))
+                            .into_iter()
+                            .filter(|v| !v.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                            .to_uppercase();
+                        limited(&p, title.translate(vec2(0., 20.)), &info, 10.5, t.muted);
+                        if let Some(delay) = state["pings"][key].as_i64() {
+                            let color = if state["activeId"] == key
+                                && state["phase"] == "online"
+                                && state["mode"] != "direct"
+                                && s(&state["disconnected"]).is_empty()
+                            {
+                                t.green
+                            } else {
+                                t.muted
+                            };
+                            label(
+                                &p,
+                                r.right_center() - vec2(44., 0.),
+                                Align2::RIGHT_CENTER,
+                                &if delay < 0 {
+                                    "—".into()
+                                } else {
+                                    format!("{delay} мс")
+                                },
+                                12.,
+                                color,
+                            );
+                        }
+                        icon(
+                            &p,
+                            if excluded { "blocked" } else { "next" },
+                            r.right_center() - vec2(24., 0.),
+                            15.,
+                            t.muted,
+                        );
+                        if b.clicked() {
+                            send("pick", v["id"].clone());
+                        }
+                        if excluded {
+                            b.on_hover_text("Исключён из автоматизации");
+                        } else {
+                            b.on_hover_text(name);
+                        }
+                    }
+                }
+                if !found {
+                    ui.add_space(24.);
+                    ui.label("Серверы не найдены");
+                }
+            });
+    }
+}

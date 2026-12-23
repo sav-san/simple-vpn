@@ -1,0 +1,332 @@
+//! sing-box child lifecycle and authenticated, loopback-only controller.
+use crate::config;
+use rand::{rngs::OsRng, RngCore};
+use reqwest::{
+    blocking::{Client, RequestBuilder, Response},
+    redirect,
+};
+use serde_json::{json, Value as V};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock, Mutex,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const START_ERR: &str = "Ядро не запустилось. Проверьте профили, сеть и другие VPN.";
+const API_ERR: &str = "Нет ответа от сетевого ядра.";
+const VALIDATION_ERR: &str = "Ядро не приняло конфигурацию. Предыдущие настройки сохранены.";
+
+#[cfg(windows)]
+fn attach_job(child: &Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    // The job is anonymous and not inherited. Even a crash of the service
+    // releases its last handle, terminating the TUN process.
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = OwnedHandle::from_raw_handle(raw);
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(handle)
+    }
+}
+
+struct Process {
+    child: Child,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+}
+impl Process {
+    fn launch(binary: &Path, mode: &str, cfg: &V) -> Result<Self, String> {
+        let mut command = Command::new(binary);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .args([mode, "-c", "stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(if mode == "run" {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .map_err(|_| "Не удалось запустить ядро sing-box.")?;
+        #[cfg(windows)]
+        let job = attach_job(&child).map_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            "Не удалось привязать ядро к службе."
+        })?;
+        let stdin = child.stdin.take().ok_or(START_ERR)?;
+        let process = Self {
+            child,
+            #[cfg(windows)]
+            _job: job,
+        };
+        let data = cfg.to_string();
+        // Keep the timeout effective even if a hung child stops draining stdin.
+        thread::spawn(move || {
+            let mut stdin = stdin;
+            let _ = stdin.write_all(data.as_bytes());
+        });
+        Ok(process)
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    selected: Mutex<String>,
+    incident: AtomicBool,
+    denied: AtomicBool,
+}
+impl Diagnostics {
+    fn observe(&self, line: &str) {
+        static ANSI: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+        if line.contains("denied") {
+            self.denied.store(true, Ordering::Relaxed);
+        }
+        if !(line.contains("open connection to ")
+            || line.contains("open packet connection to ")
+            || line.contains("listen packet connection using "))
+        {
+            return;
+        }
+        let clean = ANSI.replace_all(line, "");
+        let Some((_, tail)) = clean.split_once("using outbound/") else {
+            return;
+        };
+        let Some((_, tag)) = tail.split_once('[') else {
+            return;
+        };
+        let Some((tag, _)) = tag.split_once(']') else {
+            return;
+        };
+        let selected = self.selected.lock().unwrap();
+        if !selected.is_empty() && (tag == "VPN" || tag == selected.as_str()) {
+            self.incident.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub struct Engine {
+    process: Mutex<Option<Process>>,
+    client: Client,
+    controller: String,
+    secret: String,
+    diagnostics: Arc<Diagnostics>,
+}
+
+impl Engine {
+    pub fn validate(binary: &Path, cfg: &V) -> Result<(), String> {
+        let ids: Vec<_> = config::servers(cfg)
+            .filter_map(|s| s["id"].as_str().map(str::to_owned))
+            .collect();
+        let config = config::build(cfg, false, &ids, 33421, "check-only")?;
+        let mut process = Process::launch(binary, "check", &config)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match process.child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                _ => break,
+            }
+        }
+        Err(VALIDATION_ERR.into())
+    }
+
+    pub fn start(
+        binary: &Path,
+        cfg: &V,
+        probe_only: bool,
+        allowed: &[String],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Arc<Self>, String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| START_ERR)?;
+        let port = listener.local_addr().map_err(|_| START_ERR)?.port();
+        let mut bytes = [0u8; 32];
+        OsRng.try_fill_bytes(&mut bytes).map_err(|_| START_ERR)?;
+        let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let config = config::build(cfg, probe_only, allowed, port, &secret)?;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .build()
+            .map_err(|_| START_ERR)?;
+        if cancelled() {
+            return Err(START_ERR.into());
+        }
+        drop(listener);
+        let mut process = Process::launch(binary, "run", &config)?;
+        let diagnostics = Arc::new(Diagnostics::default());
+        let observer = Arc::clone(&diagnostics);
+        let stderr = process.child.stderr.take().ok_or(START_ERR)?;
+        thread::spawn(move || {
+            // Raw lines can contain private endpoints. Only retain boolean
+            // failure signals and never send the log contents to the desktop.
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                observer.observe(&String::from_utf8_lossy(&line));
+            }
+        });
+        let engine = Arc::new(Self {
+            process: Mutex::new(Some(process)),
+            client,
+            controller: format!("http://127.0.0.1:{port}"),
+            secret,
+            diagnostics,
+        });
+        let deadline = Instant::now() + Duration::from_secs(18);
+        while !cancelled() && engine.alive() && Instant::now() < deadline {
+            if let Ok(data) = engine.get("/proxies/VPN", 1000) {
+                if data["all"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|id| id == allowed[0].as_str()))
+                    && engine.alive()
+                    && !cancelled()
+                {
+                    return Ok(engine);
+                }
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        engine.stop();
+        if engine.diagnostics.denied.load(Ordering::Relaxed) {
+            return Err("Нет прав для запуска сетевого адаптера.".into());
+        }
+        Err(START_ERR.into())
+    }
+
+    pub fn stop(&self) {
+        drop(self.process.lock().unwrap().take());
+    }
+    pub fn alive(&self) -> bool {
+        self.process
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|p| matches!(p.child.try_wait(), Ok(None)))
+    }
+    pub fn take_incident(&self) -> bool {
+        self.diagnostics.incident.swap(false, Ordering::AcqRel)
+    }
+    fn request(&self, req: RequestBuilder, ms: u64) -> Result<Response, String> {
+        if !self.alive() {
+            return Err("Ядро остановлено.".into());
+        }
+        req.bearer_auth(&self.secret)
+            .timeout(Duration::from_millis(ms))
+            .send()
+            .map_err(|_| API_ERR)
+            .and_then(|r| {
+                if r.status().is_success() {
+                    Ok(r)
+                } else {
+                    Err(API_ERR)
+                }
+            })
+            .map_err(str::to_owned)
+    }
+    fn get(&self, route: &str, ms: u64) -> Result<V, String> {
+        self.request(self.client.get(format!("{}{route}", self.controller)), ms)?
+            .json()
+            .map_err(|_| API_ERR.to_owned())
+    }
+    pub fn connections(&self) -> Result<V, String> {
+        self.get("/connections", 1400)
+    }
+    pub fn probe(&self, id: &str) -> i64 {
+        self.probe_url(id, "https://www.gstatic.com/generate_204")
+    }
+    pub(crate) fn probe_url(&self, id: &str, url: &str) -> i64 {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("timeout", "4200")
+            .append_pair("url", url)
+            .finish();
+        self.get(&format!("/proxies/{id}/delay?{query}"), 5000)
+            .ok()
+            .and_then(|v| v["delay"].as_i64())
+            .unwrap_or(-1)
+    }
+    pub fn select(&self, id: &str) -> Result<(), String> {
+        self.request(
+            self.client
+                .put(format!("{}/proxies/VPN", self.controller))
+                .json(&json!({"name":id})),
+            3000,
+        )?;
+        let mut selected = self.diagnostics.selected.lock().unwrap();
+        *selected = id.to_owned();
+        self.diagnostics.incident.store(false, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diagnostics_are_filtered() {
+        let d = Diagnostics::default();
+        *d.selected.lock().unwrap() = "active".into();
+        for tag in ["direct", "backup", "active", "VPN"] {
+            d.observe(&format!(
+                "ERROR open connection to example.invalid using outbound/test[{tag}]: failed"
+            ));
+            assert_eq!(
+                d.incident.swap(false, Ordering::AcqRel),
+                matches!(tag, "active" | "VPN")
+            );
+        }
+    }
+    #[test]
+    fn real_sing_box_selector_waits_and_only_accepts_allowed_ids() {
+        let Some(path) = std::env::var_os("SING_BOX") else {
+            return;
+        };
+        let binary = Path::new(&path);
+        let server = |id: &str| json!({"id":id,"outbound":{"type":"http","server":"127.0.0.1","server_port":1}});
+        let mut cfg = json!({"groups":[{"servers":[server("unavailable"),server("allowed")]}],"rules":[{"kind":"folder","path":"C:/Apps (x86)/Program [1]+","action":"direct"}]});
+        for mode in ["mixed", "direct", "vpn"] {
+            cfg["mode"] = json!(mode);
+            Engine::validate(binary, &cfg).unwrap();
+        }
+        let engine = Engine::start(binary, &cfg, true, &["allowed".into()], || false).unwrap();
+        assert_eq!(engine.get("/proxies/VPN", 1000).unwrap()["now"], "WAIT");
+        assert!(engine.select("unavailable").is_err());
+        engine.select("allowed").unwrap();
+        assert_eq!(engine.get("/proxies/VPN", 1000).unwrap()["now"], "allowed");
+        assert_eq!(engine.connections().unwrap()["downloadTotal"], 0);
+        assert_eq!(engine.probe_url("allowed", "https://127.0.0.1:1/"), -1);
+        engine.stop();
+        assert!(!engine.alive());
+        assert!(engine.connections().is_err());
+    }
+}

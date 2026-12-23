@@ -3,11 +3,12 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.1.2"
-; Keep the internal product ID across the rename for a single uninstall entry.
+!define VERSION "0.2.0"
+; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
-Var Updating
 Var PreviousExe
+Var LegacyTask
+Var PriorVersion
 Name "${APP}"
 OutFile "${BUILD}/${APP}-${VERSION}-x64-Setup.exe"
 RequestExecutionLevel admin
@@ -16,12 +17,12 @@ AllowSkipFiles off
 InstallDir "$PROGRAMFILES64\${APP}"
 !define MUI_ICON "..\app.ico"
 !define MUI_UNICON "..\app.ico"
-!define MUI_WELCOMEPAGE_TEXT "Для обновления закройте приложение через меню значка в трее. Подписки и правила сохранятся. При перезапуске фоновой задачи VPN прервётся, трафик может идти напрямую.$\r$\n$\r$\nПри первой установке создаётся задача с правами SYSTEM. Она запускается при загрузке Windows. Маршруты действуют для всего ПК. Управление доступно учётной записи, подтвердившей установку.$\r$\n$\r$\nТестовая версия для личного ПК."
+!define MUI_WELCOMEPAGE_TEXT "Перед обновлением закройте приложение через меню значка в трее. Подписки и правила сохранятся. При замене сетевой службы VPN прервётся, трафик может идти напрямую.$\r$\n$\r$\nСлужба SimpleVPN работает с правами SYSTEM и запускается при загрузке Windows. Маршруты действуют для всего ПК. Управление доступно учётной записи, подтвердившей установку.$\r$\n$\r$\nТестовая версия для личного ПК."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TEXT "Откройте ${APP} через меню «Пуск». Для ручного подключения нажмите кнопку питания. При включённой автоматизации клиент подключится сам. Если список пуст, добавьте серверы кнопкой «+»."
 !insertmacro MUI_PAGE_FINISH
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "${APP} будет отключён. Удалятся приложение, фоновая задача и все сохранённые подписки и правила."
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "${APP} будет отключён. Удалятся приложение, служба и все сохранённые подписки и правила."
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
@@ -33,52 +34,68 @@ Function .onInit
   ${EndIf}
   SetRegView 64
   StrCpy $INSTDIR "$PROGRAMFILES64\${APP}"
-  ReadRegStr $0 HKLM "${UNKEY}" "DisplayVersion"
+  ReadRegStr $PriorVersion HKLM "${UNKEY}" "DisplayVersion"
   ReadRegStr $1 HKLM "${UNKEY}" "UninstallString"
-  ${If} $0 == ""
+  ${If} $PriorVersion == ""
     StrCmp $1 "" 0 unknown
     IfFileExists "$INSTDIR\*.*" unknown
     IfFileExists "$PROGRAMFILES64\VPN Tester\*.*" unknown
     Goto ok
   ${EndIf}
-
-  ; Upgrades keep the original agent directory, ACLs and scheduled task.
-  ; Only accept one of the known paths, never an arbitrary registry value.
+  ; Accept only the two known Program Files layouts. No user-supplied path.
   ${If} $1 == '"$PROGRAMFILES64\VPN Tester\Uninstall.exe"'
     StrCpy $INSTDIR "$PROGRAMFILES64\VPN Tester"
   ${ElseIf} $1 != '"$INSTDIR\Uninstall.exe"'
     Goto unknown
   ${EndIf}
-  ${If} $0 == "0.1.0"
-  ${OrIf} $0 == "0.1.1"
+  StrCpy $PreviousExe "$INSTDIR\${APP}.exe"
+  ${If} $PriorVersion == "0.1.0"
+  ${OrIf} $PriorVersion == "0.1.1"
     StrCmp $INSTDIR "$PROGRAMFILES64\VPN Tester" 0 unknown
     StrCpy $PreviousExe "$INSTDIR\VPN Tester.exe"
-  ${ElseIf} $0 == "${VERSION}"
-    StrCpy $PreviousExe "$INSTDIR\${APP}.exe"
-  ${Else}
+    IfFileExists "$INSTDIR\${APP}.exe" unknown
+  ${ElseIf} $PriorVersion != "0.1.2"
+  ${AndIf} $PriorVersion != "${VERSION}"
     Goto unknown
   ${EndIf}
   IfFileExists "$INSTDIR\Uninstall.exe" 0 unknown
   IfFileExists "$PreviousExe" 0 unknown
-  IfFileExists "$INSTDIR\resources\app\package.json" 0 unknown
-  IfFileExists "$INSTDIR\agent\service.js" 0 unknown
-  IfFileExists "$INSTDIR\agent\node.exe" 0 unknown
   IfFileExists "$INSTDIR\agent\core\sing-box.exe" 0 unknown
   IfFileExists "$INSTDIR\agent\private\*.*" 0 unknown
   IfFileExists "$INSTDIR\agent\control\*.*" 0 unknown
-  StrCpy $Updating 1
+  IfFileExists "$INSTDIR\Uninstall.previous.exe" unknown
+  IfFileExists "$INSTDIR\SimpleVPN.previous.exe" unknown
+  IfFileExists "$INSTDIR\agent\core.previous\*.*" unknown
+  ${If} $PriorVersion != "${VERSION}"
+    IfFileExists "$INSTDIR\resources\app\package.json" 0 unknown
+    IfFileExists "$INSTDIR\agent\service.js" 0 unknown
+    IfFileExists "$INSTDIR\agent\node.exe" 0 unknown
+    ${If} $INSTDIR == "$PROGRAMFILES64\VPN Tester"
+      StrCpy $LegacyTask "VPN Tester - Network"
+    ${Else}
+      StrCpy $LegacyTask "SimpleVPN - Network"
+    ${EndIf}
+  ${EndIf}
   Goto ok
   unknown:
-    MessageBox MB_ICONSTOP "Не удалось подтвердить установку SimpleVPN ${VERSION} или VPN Tester 0.1.0–0.1.1. Файлы оставлены без изменений." /SD IDOK
+    MessageBox MB_ICONSTOP "Не удалось подтвердить предыдущую установку. Файлы оставлены без изменений." /SD IDOK
     Abort
   ok:
 FunctionEnd
 
-!macro RunTask ACTION
+!macro Task CMD
   ${DisableX64FSRedirection}
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INSTDIR\agent\task.ps1" -Mode ${ACTION}'
+  nsExec::ExecToLog '"$SYSDIR\schtasks.exe" ${CMD} /TN "\$LegacyTask"'
   Pop $0
   ${EnableX64FSRedirection}
+!macroend
+
+!macro Run EXE SWITCH
+  ClearErrors
+  StrCpy $0 1
+  ExecWait '"$INSTDIR\${EXE}" ${SWITCH}' $0
+  IfErrors 0 +2
+    StrCpy $0 1
 !macroend
 
 !macro RegisterScheme SCHEME
@@ -101,65 +118,127 @@ FunctionEnd
 Section
   SetRegView 64
   SetShellVarContext all
-  ${If} $Updating == 1
-    ; Request exclusive write access without changing the existing executable.
+  ${If} $LegacyTask != ""
     retryClose:
       System::Call 'kernel32::CreateFileW(w "$PreviousExe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r0'
       ${If} $0 == -1
-        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Не удалось открыть приложение для обновления. В меню значка в трее выберите «Закрыть окно и значок», затем нажмите «Повторить»." /SD IDCANCEL IDRETRY retryClose
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Закройте приложение через пункт «Закрыть окно и значок» в меню значка в трее." /SD IDCANCEL IDRETRY retryClose
         Abort
       ${EndIf}
       System::Call 'kernel32::CloseHandle(p r0)'
   ${EndIf}
+
+  ; Stage the complete replacement in Program Files before interrupting VPN.
+  ; Neither the private directory nor its settings are included in the payload.
   SetOutPath "$INSTDIR"
-  File "${BUILD}/dist/${APP}.exe"
-  File "${BUILD}/dist/*.dll"
-  File "${BUILD}/dist/*.bin"
-  File "${BUILD}/dist/*.pak"
-  File "${BUILD}/dist/*.dat"
-  File "${BUILD}/dist/*.json"
-  File "${BUILD}/dist/LICENSE*"
+  File "/oname=SimpleVPN.next.exe" "${BUILD}/SimpleVPN.exe"
   File "NOTICE.txt"
-  SetOutPath "$INSTDIR\locales"
-  File "${BUILD}/dist/locales/en-US.pak"
-  File "${BUILD}/dist/locales/ru.pak"
-  SetOutPath "$INSTDIR\resources\app"
-  File /r "${BUILD}/dist/resources/app/*"
-  ${If} $Updating == 1
-    ; The 0.1.0 helper only knows Install and Remove. Replace it before
-    ; asking for Upgrade, without extracting anything into private or control.
-    SetOutPath "$INSTDIR\agent"
-    File "${BUILD}/dist/agent/task.ps1"
-    SetOutPath "$INSTDIR\agent\pending"
-    File "${BUILD}/dist/agent/*.js"
-    SetOutPath "$INSTDIR"
-    !insertmacro RunTask Upgrade
-    ${If} $0 != 0
-      MessageBox MB_ICONSTOP "Не удалось обновить фоновую задачу ${APP}. Проверьте Планировщик заданий и повторите установку. Подписки и правила сохранены." /SD IDOK
-      SetErrorLevel 1
-      Abort
-    ${EndIf}
-    RMDir "$INSTDIR\agent\pending"
-  ${Else}
-    SetOutPath "$INSTDIR\agent"
-    File /r "${BUILD}/dist/agent/*"
-    SetOutPath "$INSTDIR"
+  File "${BUILD}/ThirdParty.txt"
+  File "/oname=COPYING.txt" "../LICENSE"
+  File "../assets/flag-icons-LICENSE"
+  File "../assets/i18n-iso-countries-LICENSE"
+  SetOutPath "$INSTDIR\agent"
+  File "${BUILD}/sing-box-v1.13.21-source.tar.gz"
+  SetOutPath "$INSTDIR\agent\core.next"
+  File "${BUILD}/core/*"
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  WriteUninstaller "$INSTDIR\Uninstall.next.exe"
+  IfErrors failed
+
+  ${If} $PreviousExe != ""
+    ; The Rust service and UI use the same executable. Check user sessions
+    ; only, without stopping the network while the close prompt is open.
+    retryDesktop:
+      !insertmacro Run "SimpleVPN.next.exe" "--prepare-upgrade"
+      ${If} $0 != 0
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Не удалось подтвердить, что приложение закрыто. В меню значка в трее выберите «Закрыть окно и значок», затем нажмите «Повторить»." /SD IDCANCEL IDRETRY retryDesktop
+        Delete "$INSTDIR\Uninstall.next.exe"
+        Delete "$INSTDIR\SimpleVPN.next.exe"
+        RMDir /r "$INSTDIR\agent\core.next"
+        SetErrorLevel 1
+        Abort
+      ${EndIf}
   ${EndIf}
 
-  ; Replace the legacy uninstaller, links and protocol handlers after upgrade.
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ${If} $LegacyTask != ""
+    ; Keep the old task registered until the new service has started.
+    !insertmacro Task "/Change /Disable"
+    StrCmp $0 0 0 failed
+    !insertmacro Task "/End"
+    !insertmacro Run "SimpleVPN.next.exe" "--stop-legacy"
+    StrCmp $0 0 0 resumePrevious
+  ${ElseIf} $PriorVersion == "${VERSION}"
+    !insertmacro Run "SimpleVPN.exe" "--remove-service"
+    StrCmp $0 0 0 failed
+  ${EndIf}
+
+  ClearErrors
+  ${If} $PreviousExe != ""
+    Rename "$PreviousExe" "$INSTDIR\SimpleVPN.previous.exe"
+    IfErrors resumePrevious
+    Rename "$INSTDIR\agent\core" "$INSTDIR\agent\core.previous"
+    IfErrors restorePreviousExe
+  ${EndIf}
+  Rename "$INSTDIR\agent\core.next" "$INSTDIR\agent\core"
+  IfErrors restorePreviousCore
+  Rename "$INSTDIR\SimpleVPN.next.exe" "$INSTDIR\SimpleVPN.exe"
+  IfErrors discardNewCore
+  !insertmacro Run "SimpleVPN.exe" "--install-service"
+  StrCmp $0 0 0 rollback
+  ClearErrors
+  ${If} $PreviousExe != ""
+    Rename "$INSTDIR\Uninstall.exe" "$INSTDIR\Uninstall.previous.exe"
+    IfErrors rollback
+  ${EndIf}
+  Rename "$INSTDIR\Uninstall.next.exe" "$INSTDIR\Uninstall.exe"
+  IfErrors restorePreviousUninstaller
+  ${If} $LegacyTask != ""
+    !insertmacro Task "/Delete /F"
+    StrCmp $0 0 0 discardNewUninstaller
+  ${EndIf}
+
+  Delete "$INSTDIR\Uninstall.previous.exe"
+  Delete "$INSTDIR\SimpleVPN.previous.exe"
+  RMDir /r "$INSTDIR\agent\core.previous"
+  ${If} $LegacyTask != ""
+    ; Remove only known old runtime files, never the agent directory.
+    Delete "$INSTDIR\agent\node.exe"
+    Delete "$INSTDIR\agent\Node-LICENSE"
+    Delete "$INSTDIR\agent\task.ps1"
+    Delete "$INSTDIR\agent\config.js"
+    Delete "$INSTDIR\agent\channel.js"
+    Delete "$INSTDIR\agent\service.js"
+    Delete "$INSTDIR\agent\engine.js"
+    Delete "$INSTDIR\agent\eligibility.js"
+    Delete "$INSTDIR\agent\traffic.js"
+    Delete "$INSTDIR\agent\monitor.js"
+    Delete "$INSTDIR\agent\profiles.js"
+    Delete "$INSTDIR\chrome_100_percent.pak"
+    Delete "$INSTDIR\chrome_200_percent.pak"
+    Delete "$INSTDIR\d3dcompiler_47.dll"
+    Delete "$INSTDIR\dxcompiler.dll"
+    Delete "$INSTDIR\electron_wer.dll"
+    Delete "$INSTDIR\ffmpeg.dll"
+    Delete "$INSTDIR\resources.pak"
+    Delete "$INSTDIR\snapshot_blob.bin"
+    Delete "$INSTDIR\v8_context_snapshot.bin"
+    Delete "$INSTDIR\vk_swiftshader.dll"
+    Delete "$INSTDIR\vulkan-1.dll"
+    Delete "$INSTDIR\icudtl.dat"
+    Delete "$INSTDIR\vk_swiftshader_icd.json"
+    Delete "$INSTDIR\LICENSES.chromium.html"
+    Delete "$INSTDIR\LICENSE"
+    RMDir /r "$INSTDIR\resources\app"
+    RMDir "$INSTDIR\resources"
+    Delete "$INSTDIR\locales\en-US.pak"
+    Delete "$INSTDIR\locales\ru.pak"
+    RMDir "$INSTDIR\locales"
+  ${EndIf}
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "${APP}"
   WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\${APP}.exe"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  ${If} $Updating != 1
-    !insertmacro RunTask Install
-    ${If} $0 != 0
-      MessageBox MB_ICONSTOP "Не удалось запустить фоновую задачу. Проверьте Планировщик заданий и политику PowerShell. Удалите ${APP} через «Установленные приложения»."
-      SetErrorLevel 1
-      Abort
-    ${EndIf}
-  ${EndIf}
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${APP}.exe"
   CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${APP}.exe"
   !insertmacro RegisterScheme simplevpn
@@ -167,14 +246,63 @@ Section
   ${If} $PreviousExe == "$INSTDIR\VPN Tester.exe"
     Delete "$SMPROGRAMS\VPN Tester.lnk"
     Delete "$DESKTOP\VPN Tester.lnk"
-    Delete "$PreviousExe"
   ${EndIf}
+  Goto done
+
+  discardNewUninstaller:
+    Delete "$INSTDIR\Uninstall.exe"
+  restorePreviousUninstaller:
+    ${If} $PreviousExe != ""
+      Rename "$INSTDIR\Uninstall.previous.exe" "$INSTDIR\Uninstall.exe"
+    ${EndIf}
+  rollback:
+    !insertmacro Run "SimpleVPN.exe" "--remove-service"
+    Delete "$INSTDIR\SimpleVPN.exe"
+  discardNewCore:
+    RMDir /r "$INSTDIR\agent\core"
+  restorePreviousCore:
+    ${If} $PreviousExe != ""
+      Rename "$INSTDIR\agent\core.previous" "$INSTDIR\agent\core"
+    ${EndIf}
+  restorePreviousExe:
+    ${If} $PreviousExe != ""
+      Rename "$INSTDIR\SimpleVPN.previous.exe" "$PreviousExe"
+    ${EndIf}
+  resumePrevious:
+    ${If} $LegacyTask != ""
+      !insertmacro Task "/Change /Enable"
+      !insertmacro Task "/Run"
+    ${ElseIf} $PriorVersion == "${VERSION}"
+      !insertmacro Run "SimpleVPN.exe" "--install-service"
+    ${EndIf}
+  failed:
+    Delete "$INSTDIR\Uninstall.next.exe"
+    Delete "$INSTDIR\SimpleVPN.next.exe"
+    RMDir /r "$INSTDIR\agent\core.next"
+    ${If} $PriorVersion == ""
+      ; Only clean our own fresh payload. Never remove any user settings.
+      Delete "$INSTDIR\agent\control\session-v2.json"
+      RMDir "$INSTDIR\agent\private"
+      RMDir "$INSTDIR\agent\control"
+      Delete "$INSTDIR\agent\sing-box-v1.13.21-source.tar.gz"
+      RMDir "$INSTDIR\agent"
+      Delete "$INSTDIR\COPYING.txt"
+      Delete "$INSTDIR\NOTICE.txt"
+      Delete "$INSTDIR\ThirdParty.txt"
+      Delete "$INSTDIR\flag-icons-LICENSE"
+      Delete "$INSTDIR\i18n-iso-countries-LICENSE"
+      SetOutPath "$TEMP"
+      RMDir "$INSTDIR"
+    ${EndIf}
+    MessageBox MB_ICONSTOP "Не удалось заменить сетевую службу. Проверьте подключение и состояние предыдущей версии перед повторной установкой." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  done:
 SectionEnd
 
 Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
-  ; Use the running uninstaller's directory for both installation layouts.
   ReadRegStr $0 HKLM "${UNKEY}" "UninstallString"
   ${If} $0 != '"$INSTDIR\Uninstall.exe"'
     Abort
@@ -183,9 +311,9 @@ Section "Uninstall"
   ${AndIf} $INSTDIR != "$PROGRAMFILES64\VPN Tester"
     Abort
   ${EndIf}
-  !insertmacro RunTask Remove
+  !insertmacro Run "SimpleVPN.exe" "--uninstall"
   ${If} $0 != 0
-    MessageBox MB_ICONSTOP "Не удалось остановить задачу ${APP}. Проверьте Планировщик заданий и настройки PowerShell."
+    MessageBox MB_ICONSTOP "Не удалось остановить службу SimpleVPNNetwork."
     Abort
   ${EndIf}
   DeleteRegKey HKLM "${UNKEY}"

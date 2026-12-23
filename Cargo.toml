@@ -1,0 +1,40 @@
+[package]
+name = "simplevpn"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.91"
+license = "GPL-3.0-only"
+[[bin]]
+name = "SimpleVPN"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+base64 = "0.22"
+percent-encoding = "2"
+url = "2"
+uuid = {version="1",features=["v4"]}
+sha2 = "0.10"
+rand = "0.8"
+aes-gcm = "0.10"
+regex = "1"
+unicode-normalization="0.1"
+reqwest={version="0.12",default-features=false,features=["blocking","json","rustls-tls"]}
+chrono="0.4"
+image={version="0.25",default-features=false,features=["png","jpeg","webp","ico"]}
+rqrr={version="0.10",default-features=false,features=["img"]}
+[target.'cfg(windows)'.dependencies]
+windows-service="0.8"
+raw-window-handle="0.6"
+windows-sys={version="0.59",features=["Win32_Foundation","Win32_System_JobObjects","Win32_Security","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock","Win32_Security_Authorization","Win32_UI_WindowsAndMessaging","Win32_System_Memory","Win32_System_Services"]}
+tray-icon={version="0.21",default-features=false}
+rfd={version="0.15",default-features=false}
+arboard={version="3",default-features=false}
+eframe={version="0.31",default-features=false,features=["glow","default_fonts"]}
+[target.'cfg(not(windows))'.dependencies]
+egui="0.31"
+
+[profile.release]
+opt-level=2
+strip=true
+panic="abort"

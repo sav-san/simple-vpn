@@ -1,10 +1,11 @@
-SimpleVPN 0.1.2 - Windows x64 test build
-The application code is licensed under GNU GPL v3. See agent/core/COPYING.txt.
+SimpleVPN 0.2.0 - Windows x64 test build
+The application code is licensed under GNU GPL v3. See COPYING.txt.
 The unmodified sing-box 1.13.21 release is an independent executable distributed
-with its upstream license and source archive in agent/. Build instructions:
+with its upstream license in agent/core and source archive in agent/.
+Build instructions and upstream releases:
 https://sing-box.sagernet.org/installation/build-from-source/
 https://github.com/SagerNet/sing-box/releases/tag/v1.13.21
+
+Country data and flags: see flag-icons-LICENSE and i18n-iso-countries-LICENSE.
+The Rust application uses third-party libraries listed in Cargo.lock. See ThirdParty.txt.
 No affiliation with Happ or SagerNet.
-Electron 45.8.2 and Chromium licenses in this directory.
-Node.js 24.24.0 license in agent/Node-LICENSE.
-jsQR, flag-icons and i18n-iso-countries notices in resources/app.

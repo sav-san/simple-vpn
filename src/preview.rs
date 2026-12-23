@@ -1,0 +1,271 @@
+//! Offline renderer regression test. Rasterize the actual egui frame in memory
+//! on a headless Linux builder, with no adapter, VPN connection or service.
+use egui::{
+    epaint::{Primitive, Vertex},
+    pos2, vec2, ColorImage, Context, Event, ImageData, PointerButton, Pos2, RawInput, Rect,
+    TextureId,
+};
+use image::{Rgb, RgbImage};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+const WIDTH: u32 = 1013;
+const HEIGHT: u32 = 662;
+
+fn sample(img: &ColorImage, uv: Pos2) -> [f32; 4] {
+    let [w, h] = img.size;
+    let x = (uv.x * w as f32 - 0.5).clamp(0., (w - 1) as f32);
+    let y = (uv.y * h as f32 - 0.5).clamp(0., (h - 1) as f32);
+    let (a, b) = (x as usize, y as usize);
+    let (c, d) = ((a + 1).min(w - 1), (b + 1).min(h - 1));
+    let (tx, ty) = (x.fract(), y.fract());
+    std::array::from_fn(|i| {
+        let above = img[(a, b)][i] as f32 * (1. - tx) + img[(c, b)][i] as f32 * tx;
+        let below = img[(a, d)][i] as f32 * (1. - tx) + img[(c, d)][i] as f32 * tx;
+        above * (1. - ty) + below * ty
+    })
+}
+
+fn edge(a: Pos2, b: Pos2, p: Pos2) -> f32 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+fn included(v: f32, a: Pos2, b: Pos2) -> bool {
+    v > 0. || (v == 0. && (a.y < b.y || (a.y == b.y && a.x > b.x)))
+}
+
+fn triangle(canvas: &mut RgbImage, texture: &ColorImage, clip: Rect, vertices: [Vertex; 3]) {
+    let [a, mut b, mut c] = vertices;
+    let area = edge(a.pos, b.pos, c.pos);
+    if area.abs() < 0.00001 {
+        return;
+    }
+    if area < 0. {
+        std::mem::swap(&mut b, &mut c);
+    }
+    let inv_area = 1. / area.abs();
+    let bounds = Rect::from_points(&[a.pos, b.pos, c.pos]).intersect(clip);
+    let solid = a.uv == Pos2::ZERO && b.uv == Pos2::ZERO && c.uv == Pos2::ZERO;
+    let constant = solid && a.color == b.color && b.color == c.color;
+    for y in bounds.top().round() as u32..bounds.bottom().round() as u32 {
+        for x in bounds.left().round() as u32..bounds.right().round() as u32 {
+            let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+            let u = edge(b.pos, c.pos, p);
+            if !included(u, b.pos, c.pos) {
+                continue;
+            }
+            let v = edge(c.pos, a.pos, p);
+            if !included(v, c.pos, a.pos) {
+                continue;
+            }
+            let w = edge(a.pos, b.pos, p);
+            if !included(w, a.pos, b.pos) {
+                continue;
+            }
+            let pixel = canvas.get_pixel_mut(x, y);
+            if constant && a.color.a() == 255 {
+                *pixel = Rgb([a.color.r(), a.color.g(), a.color.b()]);
+                continue;
+            }
+            let (u, v, w) = (u * inv_area, v * inv_area, w * inv_area);
+            let tex = if solid {
+                [255.; 4]
+            } else {
+                let uv = (a.uv.to_vec2() * u + b.uv.to_vec2() * v + c.uv.to_vec2() * w).to_pos2();
+                sample(texture, uv)
+            };
+            let frag = |i: usize| {
+                let color = a.color[i] as f32 * u + b.color[i] as f32 * v + c.color[i] as f32 * w;
+                color * tex[i] / 255.
+            };
+            let remaining = 1. - frag(3) / 255.;
+            for i in 0..3 {
+                pixel[i] = (frag(i) + pixel[i] as f32 * remaining).round() as u8;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Preview {
+    ctx: Context,
+    ui: crate::ui::Ui,
+    textures: HashMap<TextureId, ColorImage>,
+    time: f64,
+    actions: Vec<String>,
+}
+
+impl Preview {
+    fn frame(&mut self, state: &Value, data: &Value, events: Vec<Event>, name: Option<&str>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH as f32, HEIGHT as f32));
+        self.time += 0.1;
+        let input = RawInput {
+            screen_rect: Some(screen),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let output = self.ctx.run(input, |ctx| {
+            self.ui.render(ctx, state, data, &mut |cmd, _| {
+                self.actions.push(cmd.to_string())
+            });
+        });
+        for (id, delta) in output.textures_delta.set {
+            let size = delta.image.size();
+            let patch = match delta.image {
+                ImageData::Color(img) => (*img).clone(),
+                ImageData::Font(img) => ColorImage {
+                    size,
+                    pixels: img.srgba_pixels(None).collect(),
+                },
+            };
+            if let Some([x, y]) = delta.pos {
+                let target = self.textures.get_mut(&id).unwrap();
+                for i in 0..size[1] {
+                    let start = (y + i) * target.width() + x;
+                    target.pixels[start..start + size[0]]
+                        .copy_from_slice(&patch.pixels[i * size[0]..(i + 1) * size[0]]);
+                }
+            } else {
+                self.textures.insert(id, patch);
+            }
+        }
+        if let Some(name) = name {
+            let mut canvas = RgbImage::new(WIDTH, HEIGHT);
+            let meshes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+            assert!(!meshes.is_empty());
+            for item in meshes {
+                let clip = item.clip_rect.intersect(screen);
+                let Primitive::Mesh(mesh) = item.primitive else {
+                    panic!("unexpected paint callback")
+                };
+                let texture = &self.textures[&mesh.texture_id];
+                for indices in mesh.indices.chunks_exact(3) {
+                    triangle(
+                        &mut canvas,
+                        texture,
+                        clip,
+                        [0, 1, 2].map(|i| mesh.vertices[indices[i] as usize]),
+                    );
+                }
+            }
+            assert!(
+                canvas.pixels().filter(|p| p[0] > 180).count() > 2000,
+                "missing UI content"
+            );
+            let dir = std::env::var_os("SIMPLEVPN_PREVIEW_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("target"));
+            canvas
+                .save(dir.join(format!("SimpleVPN-Rust{name}.png")))
+                .unwrap();
+        }
+        for id in output.textures_delta.free {
+            self.textures.remove(&id);
+        }
+    }
+
+    fn click(&mut self, state: &Value, data: &Value, pos: Pos2) {
+        for pressed in [true, false] {
+            self.frame(
+                state,
+                data,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+                None,
+            );
+        }
+        self.frame(state, data, vec![Event::PointerGone], None);
+        self.frame(state, data, vec![], None);
+    }
+}
+
+fn fixture(now: u64) -> Value {
+    let names = [
+        "Latvia",
+        "Sweden",
+        "Estonia",
+        "Netherlands",
+        "Germany",
+        "Finland",
+        "Poland",
+        "France",
+        "Switzerland",
+        "Norway",
+    ];
+    let mut pings = json!({});
+    let servers:Vec<_>=names.iter().zip([23,36,39,47,51,55,60,74,89,101]).enumerate().map(|(i,(name,ping))|{
+        let id=format!("s{i}");
+        pings[&id]=json!(ping);
+        json!({"id":id,"name":name,"protocol":"vless","transport":"tcp","security":"Reality","eligible":true})
+    }).collect();
+    json!({
+        "groups":[{"id":"g0","title":"Europe Network","updated":now,"servers":servers,"remote":true,
+            "usage":{"upload":0,"download":340u64*1073741824,"total":750u64*1073741824,"expire":now/1000+2419200}}],
+        "phase":"online","activeId":"s0","selectedId":"s0","started":now-1092000,"wanted":true,
+        "mode":"mixed","defaultRoute":"vpn","auto":true,"pings":pings,
+        "rules":[{"kind":"folder","path":r"C:\Users\Alex\AppData\Local\Chat","action":"direct"}],
+        "logs":[],"check":{"kind":"health","started":now-3800,"finished":now-3500,"nextAt":now+296500}
+    })
+}
+
+#[test]
+#[ignore = "software rasterization of the native UI, no desktop required"]
+fn preview() {
+    let now = crate::now();
+    let mut state = fixture(now);
+    let samples:Vec<_>=(0..=150u64).map(|i|{
+        let k=i as f64;
+        let down=(4300000.+2600000.*(k/9.).sin()+1200000.*(k*7.).sin()+300000.*k.cos()) as u64;
+        let up=(900000.+540000.*(k/8.).cos()+100000.*(k*22.).sin()) as u64;
+        json!({"time":now-300000+i*2000,"down":down,"up":up,"vpnDown":down*7/10,"vpnUp":up*65/100})
+    }).collect();
+    let data = json!({"samples":samples,"events":[{"time":now-203000,"name":"Germany"},{"time":now-81000,"name":"Latvia"}]});
+    let mut app = Preview::default();
+    app.frame(&state, &data, vec![], None);
+    app.frame(&state, &data, vec![], Some(""));
+    app.click(&state, &data, pos2(32., 189.));
+    app.frame(&state, &data, vec![], Some("-Rules"));
+    app.click(&state, &data, pos2(32., 279.));
+    assert!(app.ui.analytics_open());
+    app.frame(&state, &data, vec![], Some("-Analytics"));
+    app.click(&state, &data, pos2(32., 144.));
+    assert!(!app.ui.analytics_open());
+    app.click(&state, &data, pos2(777., 392.));
+    assert!(app.actions.iter().any(|cmd| cmd == "test"));
+    app.click(&state, &data, pos2(777., 231.));
+    assert!(app.actions.iter().any(|cmd| cmd == "stop"));
+    state["groups"][0]["skipped"] = json!(1);
+    app.click(&state, &data, pos2(492., 172.));
+    app.frame(&state, &data, vec![], Some("-Group"));
+    app.click(&state, &data, pos2(685., 245.));
+    state["phase"] = json!("stopped");
+    state["wanted"] = json!(false);
+    state["activeId"] = Value::Null;
+    state["started"] = json!(0);
+    state["check"] = Value::Null;
+    app.frame(&state, &data, vec![], Some("-Off"));
+    app.click(&state, &data, pos2(777., 231.));
+    assert_eq!(app.actions.last().unwrap(), "connect");
+    app.click(&state, &data, pos2(32., 189.));
+    app.click(&state, &data, pos2(298., 385.));
+    assert_eq!(app.actions.last().unwrap(), "processes");
+    app.ui.receive(
+        "processes",
+        json!([
+            {"path":r"C:\Apps\Chat\app-2.0\Chat.exe","pid":2114,"name":"Chat.exe"},
+            {"path":r"C:\Apps\Mail\Mail.exe","pid":1918,"name":"Mail.exe"},
+            {"path":r"C:\Apps\Music\Music.exe","pid":3064,"name":"Music.exe"}
+        ]),
+    );
+    app.frame(&state, &data, vec![], None);
+    app.frame(&state, &data, vec![], Some("-Processes"));
+}
