@@ -155,7 +155,9 @@ impl Ui {
             && !matches!(s(&state["phase"]), "offline" | "stopped")
             && disconnected.is_empty();
         let direct = state["mode"] == "direct";
-        let online = active && !direct && proxy_error.is_empty();
+        let session = active && !direct && proxy_error.is_empty();
+        let switching = session && state["phase"] == "switching";
+        let online = session && !switching;
         let offline =
             state["phase"] == "offline" || !disconnected.is_empty() || !proxy_error.is_empty();
         let wanted = state["wanted"] == true;
@@ -167,6 +169,8 @@ impl Ui {
             "Нет соединения"
         } else if active && direct {
             "Напрямую"
+        } else if switching {
+            "Переключение…"
         } else if online {
             "Подключено"
         } else if wanted {
@@ -175,7 +179,7 @@ impl Ui {
             "Отключено"
         };
         let time = now();
-        let timer = online && ms(&state["started"]) > 0;
+        let timer = session && ms(&state["started"]) > 0;
         let size = if compact { 70. } else { 80. };
         let gap = if compact {
             24.

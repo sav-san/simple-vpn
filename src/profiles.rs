@@ -52,11 +52,11 @@ fn label(input: &str) -> String {
         .collect()
 }
 
-fn field(text: &str) -> Option<&str> {
+pub(crate) fn field(text: &str) -> Option<&str> {
     (!text.chars().any(|c| c.is_control() || c == '\u{fffd}')).then_some(text)
 }
 
-fn host(input: &str) -> Option<String> {
+pub(crate) fn host(input: &str) -> Option<String> {
     let name = field(input)?;
     let name = name
         .strip_prefix('[')
@@ -121,19 +121,93 @@ fn param<'a>(q: &'a Params, keys: &[&str], default: &'a str) -> &'a str {
         .unwrap_or(default)
 }
 
+// These fields represent URL paths within the selected origin. They must
+// never supply another authority, a local file or additional headers.
+fn origin_path(input: &str) -> Option<&str> {
+    let path = field(input)?;
+    field(&decode(path)?)?;
+    (path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains(['\\', '#'])
+        && path.len() <= MAX_LINK)
+        .then_some(path)
+}
+
+pub(crate) fn spider_path(input: &str) -> Option<&str> {
+    // Xray interprets these query keys as tuning knobs, not as URL data.
+    if let Some((_, query)) = input.split_once('?') {
+        if form_urlencoded::parse(query.as_bytes())
+            .any(|(key, _)| matches!(key.as_ref(), "p" | "c" | "t" | "i" | "r"))
+        {
+            return None;
+        }
+    }
+    origin_path(input)
+}
+
+pub(crate) fn xhttp(path: &str, authority: &str, mode: &str) -> Option<Value> {
+    if !matches!(mode, "auto" | "packet-up" | "stream-up" | "stream-one") {
+        return None;
+    }
+    if !authority.is_empty() {
+        let u = Url::parse(&format!("https://{}/", field(authority)?)).ok()?;
+        if authority.contains(['/', '\\', '?', '#', '@'])
+            || authority.chars().any(char::is_whitespace)
+            || u.port() == Some(0)
+        {
+            return None;
+        }
+        host(u.host_str()?)?;
+    }
+    Some(json!({"path":origin_path(path)?,"host":authority,"mode":mode}))
+}
+
+pub(crate) fn fingerprint(fp: &str) -> Option<&str> {
+    matches!(
+        fp,
+        "chrome"
+            | "firefox"
+            | "edge"
+            | "safari"
+            | "360"
+            | "qq"
+            | "ios"
+            | "android"
+            | "random"
+            | "randomized"
+    )
+    .then_some(fp)
+}
+
+pub(crate) fn valid_reality(key: &str, sid: &str) -> bool {
+    key.len() == 43
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        && sid.len() <= 16
+        && sid.len() % 2 == 0
+        && sid.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 fn tls_options(mode: &str, q: &Params, protocol: &str) -> Option<Value> {
     if !matches!(mode, "tls" | "reality") {
         return None;
     }
     let mut tls = json!({"enabled":true});
     let sni = param(q, &["sni", "peer", "serverName"], "");
+    if sni.eq_ignore_ascii_case("frommitm") {
+        return None;
+    }
     if !sni.is_empty() {
         tls["server_name"] = json!(host(sni)?);
     }
     let alpn = param(q, &["alpn"], "");
     if !alpn.is_empty() {
         let protocols: Vec<_> = field(alpn)?.split(',').map(str::trim).collect();
-        if protocols.iter().any(|s| s.is_empty() || s.len() > 255) {
+        if protocols
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 255 || s.eq_ignore_ascii_case("frommitm"))
+        {
             return None;
         }
         tls["alpn"] = json!(protocols);
@@ -142,19 +216,19 @@ fn tls_options(mode: &str, q: &Params, protocol: &str) -> Option<Value> {
         let key = param(q, &["pbk", "publicKey"], "");
         let key = key.strip_suffix('=').unwrap_or(key);
         let sid = param(q, &["sid", "shortId"], "");
-        if protocol != "vless"
-            || sni.is_empty()
-            || key.len() != 43
-            || !key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-            || sid.len() > 16
-            || sid.len() % 2 != 0
-            || !sid.bytes().all(|c| c.is_ascii_hexdigit())
-        {
+        if protocol != "vless" || sni.is_empty() || !valid_reality(key, sid) {
             return None;
         }
         tls["reality"] = json!({"enabled":true,"public_key":key,"short_id":sid});
+        let spider = param(q, &["spx", "spiderX"], "/");
+        if spider != "/"
+            && matches!(
+                param(q, &["type"], "tcp"),
+                "tcp" | "raw" | "grpc" | "xhttp" | "splithttp"
+            )
+        {
+            tls["reality"]["spider_x"] = json!(spider_path(spider)?);
+        }
     }
     let fp = param(
         q,
@@ -162,24 +236,10 @@ fn tls_options(mode: &str, q: &Params, protocol: &str) -> Option<Value> {
         if mode == "reality" { "chrome" } else { "none" },
     );
     if fp != "none" || mode == "reality" {
-        if protocol == "hysteria2"
-            || !matches!(
-                fp,
-                "chrome"
-                    | "firefox"
-                    | "edge"
-                    | "safari"
-                    | "360"
-                    | "qq"
-                    | "ios"
-                    | "android"
-                    | "random"
-                    | "randomized"
-            )
-        {
+        if protocol == "hysteria2" {
             return None;
         }
-        tls["utls"] = json!({"enabled":true,"fingerprint":fp});
+        tls["utls"] = json!({"enabled":true,"fingerprint":fingerprint(fp)?});
     }
     Some(tls)
 }
@@ -235,6 +295,17 @@ fn configure(out: &mut Value, q: &Params, mode: &str) -> Option<()> {
     let path = field(param(q, &["path"], "/"))?;
     let authority = field(param(q, &["host"], ""))?;
     out["transport"] = match kind {
+        "xhttp" | "splithttp" if out["type"] == "vless" && matches!(mode, "reality" | "tls") => {
+            // Only the basic single-origin XHTTP form is supported. Never
+            // silently discard or pass through nested download transports.
+            if !matches!(param(q, &["extra"], ""), "" | "{}") || q.contains_key("downloadSettings")
+            {
+                return None;
+            }
+            let mut t = xhttp(path, authority, param(q, &["mode"], "auto"))?;
+            t["type"] = json!("xhttp");
+            t
+        }
         "ws" => {
             let mut t = json!({"type":"ws","path":path});
             if !authority.is_empty() {
@@ -500,14 +571,35 @@ fn xray(profile: &Value) -> Option<Value> {
     if p["protocol"] != "vless" || (!p["mux"].is_null() && p["mux"]["enabled"] != false) {
         return None;
     }
-    only(&p["settings"], &["vnext"])?;
-    let target = one(&p["settings"]["vnext"])?;
-    only(target, &["address", "port", "users"])?;
-    let user = one(&target["users"])?;
-    only(
-        user,
-        &["id", "encryption", "flow", "email", "level", "security"],
-    )?;
+    // Accept the old vnext form in subscriptions and the current flat
+    // form. In both cases require one destination and one user.
+    let settings = &p["settings"];
+    let (target, user) = if settings.get("vnext").is_some() {
+        only(settings, &["vnext"])?;
+        let target = one(&settings["vnext"])?;
+        only(target, &["address", "port", "users"])?;
+        let user = one(&target["users"])?;
+        only(
+            user,
+            &["id", "encryption", "flow", "email", "level", "security"],
+        )?;
+        (target, user)
+    } else {
+        only(
+            settings,
+            &[
+                "address",
+                "port",
+                "id",
+                "encryption",
+                "flow",
+                "email",
+                "level",
+                "security",
+            ],
+        )?;
+        (settings, settings)
+    };
     if !user["security"].is_null()
         && !matches!(user["security"].as_str(), Some("auto" | "none" | ""))
     {
@@ -515,39 +607,61 @@ fn xray(profile: &Value) -> Option<Value> {
     }
     let stream = &p["streamSettings"];
     let mode = stream["security"].as_str()?;
-    let transport = stream["network"].as_str().unwrap_or("tcp");
-    if !matches!(mode, "reality" | "tls") || !matches!(transport, "tcp" | "raw") {
+    let transport = match (stream.get("network"), stream.get("method")) {
+        (Some(t), None) | (None, Some(t)) => t.as_str()?,
+        (None, None) => "tcp",
+        _ => return None,
+    };
+    if !matches!(mode, "reality" | "tls") {
         return None;
     }
     let tls_key = format!("{mode}Settings");
-    only(
-        stream,
-        &[
-            "network",
-            "security",
-            &tls_key,
-            "tcpSettings",
-            "rawSettings",
-        ],
-    )?;
-    for tcp in [&stream["tcpSettings"], &stream["rawSettings"]] {
-        if tcp.is_null() {
-            continue;
+    let mut q = copy_params(user, &[("encryption", "encryption"), ("flow", "flow")])?;
+    match transport {
+        "tcp" | "raw" => {
+            only(
+                stream,
+                &[
+                    "network",
+                    "method",
+                    "security",
+                    &tls_key,
+                    "tcpSettings",
+                    "rawSettings",
+                ],
+            )?;
+            for tcp in [&stream["tcpSettings"], &stream["rawSettings"]] {
+                if tcp.is_null() {
+                    continue;
+                }
+                only(tcp, &["header", "acceptProxyProtocol"])?;
+                if !matches!(tcp["acceptProxyProtocol"], Value::Null | Value::Bool(false))
+                    || (!tcp["header"].is_null() && tcp["header"]["type"] != "none")
+                {
+                    return None;
+                }
+            }
         }
-        only(tcp, &["header", "acceptProxyProtocol"])?;
-        if !matches!(tcp["acceptProxyProtocol"], Value::Null | Value::Bool(false))
-            || (!tcp["header"].is_null() && tcp["header"]["type"] != "none")
-        {
-            return None;
+        "xhttp" | "splithttp" => {
+            let key = format!("{transport}Settings");
+            only(stream, &["network", "method", "security", &tls_key, &key])?;
+            if let Some(settings) = stream.get(&key) {
+                only(settings, &["path", "host", "mode", "extra"])?;
+                if let Some(extra) = settings.get("extra") {
+                    only(extra, &[])?;
+                }
+                q.extend(copy_params(
+                    settings,
+                    &[("path", "path"), ("host", "host"), ("mode", "mode")],
+                )?);
+            }
         }
+        _ => return None,
     }
     let tls = &stream[tls_key.as_str()];
     let mut keys = vec!["serverName", "fingerprint", "alpn", "allowInsecure"];
     if mode == "reality" {
         keys.extend(["publicKey", "password", "shortId", "spiderX", "show"]);
-        if !tls["spiderX"].is_null() && tls["spiderX"] != "/" && tls["spiderX"] != "" {
-            return None;
-        }
         if !tls["publicKey"].is_null()
             && !tls["password"].is_null()
             && tls["password"] != tls["publicKey"]
@@ -556,7 +670,6 @@ fn xray(profile: &Value) -> Option<Value> {
         }
     }
     only(tls, &keys)?;
-    let mut q = copy_params(user, &[("encryption", "encryption"), ("flow", "flow")])?;
     q.extend(copy_params(
         tls,
         &[
@@ -566,6 +679,7 @@ fn xray(profile: &Value) -> Option<Value> {
             ("publicKey", "pbk"),
             ("password", "publicKey"),
             ("shortId", "sid"),
+            ("spiderX", "spx"),
         ],
     )?);
     if !tls["alpn"].is_null() {
@@ -627,7 +741,10 @@ pub fn parse(text: &str) -> Result<Value, String> {
             skipped += 1;
         }
         if servers.is_empty() {
-            return Err("Поддерживается извлечение отдельных серверов VLESS TCP с REALITY или TLS из JSON Xray.".into());
+            return Err(
+                "В JSON Xray поддерживаются отдельные серверы VLESS TCP и XHTTP с REALITY или TLS."
+                    .into(),
+            );
         }
         return Ok(json!({"servers":servers,"skipped":skipped,"extracted":servers.len()}));
     }
@@ -818,6 +935,7 @@ pub fn fetch(url: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xray_out::outbound;
     const ID: &str = "bf000d23-0752-40b4-affe-68f7707a9661";
     const KEY: &str = "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0";
     fn vless_link() -> String {
@@ -846,6 +964,129 @@ mod tests {
                 }}],"skipped":0
             })
         );
+    }
+
+    #[test]
+    fn xray_accepts_saved_profiles_and_preserves_protocol_settings() {
+        let out = link(&reality()).unwrap()["outbound"].take();
+        assert_eq!(
+            out,
+            link(&reality().replace("&sid=", "&spx=%2F&sid=")).unwrap()["outbound"]
+        );
+        assert_eq!(
+            outbound(&out).unwrap().unwrap(),
+            json!({
+                "protocol":"vless",
+                "settings":{"address":"example.org","port":443,"id":ID,"encryption":"none","flow":"xtls-rprx-vision"},
+                "streamSettings":{"network":"tcp","security":"reality","realitySettings":{
+                    "serverName":"example.net","password":KEY,"shortId":"0123","fingerprint":"chrome","spiderX":"/"}}
+            })
+        );
+        let mut vmess = link(&vmess_link()).unwrap()["outbound"].take();
+        let v = outbound(&vmess).unwrap().unwrap();
+        assert_eq!(
+            v["streamSettings"]["wsSettings"],
+            json!({"host":"example.net","path":"/app?ed=2048"})
+        );
+        assert_eq!(v["settings"]["security"], "auto");
+        vmess["alter_id"] = json!(12);
+        assert_eq!(outbound(&vmess).unwrap(), None);
+        for uri in [
+            format!("{}?type=h2&security=tls", vless_link()),
+            vless_link(),
+            "ss://aes-128-gcm:password@example.org:443".to_owned(),
+            "hy2://password@example.org".to_owned(),
+        ] {
+            assert_eq!(outbound(&link(&uri).unwrap()["outbound"]).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn xhttp_uri_legacy_and_flat_json_are_equivalent() {
+        let uri=format!("{}?type=xhttp&mode=stream-up&security=reality&sni=example.net&pbk={KEY}&sid=0123&spx=%2Findex&path=%2Fapp&host=example.net",vless_link());
+        let out = link(&uri).unwrap()["outbound"].take();
+        let expected = json!({"host":"example.net","mode":"stream-up","path":"/app"});
+        assert_eq!(out["transport"]["type"], "xhttp");
+        let mut v = outbound(&out).unwrap().unwrap();
+        assert_eq!(v["streamSettings"]["xhttpSettings"], expected);
+        assert_eq!(v["streamSettings"]["realitySettings"]["spiderX"], "/index");
+        assert_eq!(xray(&v).unwrap()["outbound"], out);
+        v["settings"] = json!({"vnext":[{"address":"example.org","port":443,
+              "users":[{"id":ID,"encryption":"none"}]}]});
+        assert_eq!(xray(&v).unwrap()["outbound"], out);
+        for change in [
+            "&extra=%7B%22headers%22%3A%7B%7D%7D",
+            "&host=user@host",
+            "&allowInsecure=true",
+            "&spx=%2F%3Fc%3D999",
+            "&path=file%3A%2F%2Fprivate",
+            "&path=%2Fbad%25",
+            "&path=%2F%2Fother.net",
+            "&mode=wrong",
+            "&flow=xtls-rprx-vision",
+            "&spx=%2Fhello%0D%0A",
+            "&downloadSettings=bad",
+        ] {
+            assert!(link(&format!("{uri}{change}")).is_none(), "{change}");
+        }
+        for key in ["downloadSettings", "extra", "sockopt", "headers"] {
+            let mut profile = v.clone();
+            profile["streamSettings"]["xhttpSettings"][key] = json!({"server":"external.example"});
+            assert!(xray(&profile).is_none());
+        }
+        let mut modified = out;
+        modified["transport"]["extra"] = json!({"downloadSettings":{}});
+        modified["tls"]["certificate_path"] = json!("foreign");
+        modified["detour"] = json!("direct");
+        let safe = outbound(&modified).unwrap().unwrap();
+        assert_eq!(safe["streamSettings"], v["streamSettings"]);
+        assert!(safe.get("detour").is_none());
+        modified["tls"]["insecure"] = json!(true);
+        assert!(outbound(&modified).is_err());
+    }
+
+    #[test]
+    fn xray_validates_generated_outbounds() {
+        let Some(binary) = std::env::var_os("XRAY") else {
+            return;
+        };
+        let links = [
+            reality(),
+            vmess_link(),
+            "trojan://password@example.org:443".to_owned(),
+            "trojan://password@example.org:443?type=grpc&serviceName=tunnel&sni=example.net"
+                .to_owned(),
+            format!("{}?type=httpupgrade&security=tls", vless_link()),
+            format!("{}?type=ws&security=tls&fp=firefox", vless_link()),
+            format!(
+                "{}?type=xhttp&security=tls&mode=packet-up&alpn=h2",
+                vless_link()
+            ),
+            format!(
+                "{}?type=xhttp&security=reality&pbk={KEY}&sni=example.net&spx=%2Findex",
+                vless_link()
+            ),
+            format!("vless://{ID}@127.0.0.1:1234"),
+        ];
+        let outbounds: Vec<_> = links
+            .iter()
+            .enumerate()
+            .map(|(i, link)| {
+                let mut out = outbound(&parse(link).unwrap()["servers"][0]["outbound"])
+                    .unwrap()
+                    .unwrap();
+                out["tag"] = json!(format!("test-{i}"));
+                out
+            })
+            .collect();
+        let mut child = std::process::Command::new(binary)
+            .args(["run", "-test", "-config", "stdin:"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &json!({"outbounds":outbounds}))
+            .unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]

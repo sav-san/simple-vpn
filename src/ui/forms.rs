@@ -600,7 +600,7 @@ impl Ui {
                     concat!(
                         "Версия ",
                         env!("CARGO_PKG_VERSION"),
-                        " · Windows x64 · sing-box 1.13.21"
+                        " · Windows x64 · sing-box 1.13.21 · Xray 26.12.22"
                     ),
                     t.muted,
                 );

@@ -3,7 +3,7 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.2.3"
+!define VERSION "0.2.4"
 ; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
 Var PreviousExe
@@ -58,6 +58,7 @@ Function .onInit
   ${ElseIf} $PriorVersion == "0.2.0"
   ${OrIf} $PriorVersion == "0.2.1"
   ${OrIf} $PriorVersion == "0.2.2"
+  ${OrIf} $PriorVersion == "0.2.3"
   ${OrIf} $PriorVersion == "${VERSION}"
     ; Native upgrades and repairs both replace the existing Windows service.
     StrCpy $NativeUpgrade "yes"
@@ -146,7 +147,12 @@ Section
   SetOutPath "$INSTDIR\agent"
   File "${BUILD}/sing-box-v1.13.21-source.tar.gz"
   SetOutPath "$INSTDIR\agent\core.next"
-  File "${BUILD}/core/*"
+  File "${BUILD}/core/sing-box.exe"
+  File "${BUILD}/core/libcronet.dll"
+  File "${BUILD}/core/LICENSE"
+  File "${BUILD}/core/xray.exe"
+  File "${BUILD}/core/Xray-LICENSE.txt"
+  File "${BUILD}/core/Xray-v26.12.22-source.tar.gz"
   SetOutPath "$INSTDIR"
   ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall.next.exe"

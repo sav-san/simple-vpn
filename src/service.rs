@@ -39,6 +39,11 @@ fn ids(cfg: &V, restrict: bool) -> Vec<String> {
 }
 fn public_server(server: &V) -> V {
     let outbound = &server["outbound"];
+    let core = match crate::xray_out::outbound(outbound) {
+        Ok(Some(_)) => "Xray",
+        Ok(None) => "sing-box",
+        Err(_) => "",
+    };
     let default_transport = if outbound["type"] == "hysteria2" {
         "quic"
     } else {
@@ -56,7 +61,7 @@ fn public_server(server: &V) -> V {
     };
     json!({
         "id": server["id"], "name": server["name"], "protocol": outbound["type"],
-        "transport": transport, "security": security, "eligible": eligible(server)
+        "transport": transport, "security": security, "core": core, "eligible": eligible(server)
     })
 }
 fn public(cfg: &V) -> V {
@@ -87,6 +92,36 @@ fn routing_changed(old: &V, fresh: &V) -> bool {
             .zip(b)
             .any(|(x, y)| x["id"] != y["id"] || eligible(x) != eligible(y))
 }
+// Versions before 0.2.4 ignored non-default REALITY spider paths in
+// links. Retain the selected endpoint on the first subscription refresh
+// only if the new list has an unambiguous match.
+fn refreshed_selection(old: &V, fresh: &V, selected: &V) -> V {
+    let servers = list(&fresh["servers"]);
+    let Some(prev) = list(&old["servers"]).iter().find(|s| s["id"] == *selected) else {
+        return selected.clone();
+    };
+    if servers.iter().any(|s| s["id"] == *selected)
+        || !prev["outbound"]["tls"]["reality"].is_object()
+        || !prev["outbound"]["tls"]["reality"]["spider_x"].is_null()
+    {
+        return selected.clone();
+    }
+    let mut matches = servers.iter().filter(|s| {
+        let mut candidate = s["outbound"].clone();
+        if let Some(reality) = candidate
+            .pointer_mut("/tls/reality")
+            .and_then(V::as_object_mut)
+        {
+            reality.remove("spider_x");
+        }
+        candidate == prev["outbound"]
+    });
+    match (matches.next(), matches.next()) {
+        (Some(server), None) => server["id"].clone(),
+        _ => selected.clone(),
+    }
+}
+
 fn group(input: &str, old: &V) -> R<V> {
     let remote = input
         .get(..8)
@@ -572,7 +607,10 @@ impl Service {
                         .as_ref()
                         .map(|l| l.monitor.clone())
                         .ok_or("Идёт выбор сервера.")?;
-                    if matches!(text(&m.snapshot()["phase"]), "testing" | "switching") {
+                    if matches!(
+                        text(&m.snapshot()["phase"]),
+                        "stopped" | "testing" | "switching"
+                    ) {
                         return Err("Идёт выбор сервера.".into());
                     }
                     m.manual(id)?;
@@ -621,6 +659,7 @@ impl Service {
                     .log(&format!("Добавлено серверов · {n}"));
             }
             "delete" | "refresh" => {
+                let selected = cfg["selectedId"].clone();
                 let gs = cfg["groups"].as_array_mut().unwrap();
                 let pos = gs
                     .iter()
@@ -638,7 +677,9 @@ impl Service {
                     }
                     let fresh = group(url, old)?;
                     let changed = routing_changed(old, &fresh);
+                    let selected = refreshed_selection(old, &fresh, &selected);
                     gs[pos] = fresh;
+                    cfg["selectedId"] = selected;
                     self.commit(cfg, changed, wanted)?;
                     self.inner.lock().unwrap().log("Подписка обновлена")
                 }
@@ -751,7 +792,7 @@ impl Service {
         let (cfg, engine, serial, active) = {
             let i = self.inner.lock().unwrap();
             (
-                json!({"mode":i.cfg["mode"],"defaultRoute":i.cfg["defaultRoute"],"rules":i.cfg["rules"]}),
+                json!({"mode":i.cfg["mode"],"defaultRoute":i.cfg["defaultRoute"],"rules":i.cfg["rules"],"bridge":i.live.as_ref().is_some_and(|l| l.engine.uses_xray)}),
                 i.live.as_ref().map(|l| l.engine.clone()),
                 i.serial,
                 i.last.clone(),
@@ -841,7 +882,7 @@ mod tests {
         assert_eq!(fresh["servers"][1]["id"], cfg["selectedId"]);
         assert!(!routing_changed(old, &fresh));
         assert_eq!(ids(&cfg, true), vec![text(&old["servers"][0]["id"])]);
-        if let Some(binary) = std::env::var_os("SING_BOX") {
+        if let (Some(binary), Some(_)) = (std::env::var_os("SING_BOX"), std::env::var_os("XRAY")) {
             Engine::validate(std::path::Path::new(&binary), &cfg).unwrap();
         }
         assert_eq!(fs::read(&file).unwrap(), saved);
@@ -893,6 +934,22 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn first_refresh_keeps_the_selected_reality_server() {
+        let uri = "vless://bf000d23-0752-40b4-affe-68f7707a9661@example.org:443?security=reality&sni=example.net&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0";
+        let old = group(uri, &V::Null).unwrap();
+        let id = &old["servers"][0]["id"];
+        let fresh = group(&format!("{uri}&spx=%2Fpath"), &old).unwrap();
+        assert_eq!(public_server(&fresh["servers"][0])["core"], "Xray");
+        assert_eq!(
+            refreshed_selection(&old, &fresh, id),
+            fresh["servers"][0]["id"]
+        );
+        assert!(routing_changed(&old, &fresh));
+        let variants = group(&format!("{uri}&spx=%2Fa\n{uri}&spx=%2Fb"), &old).unwrap();
+        assert_eq!(refreshed_selection(&old, &variants, id), *id);
+    }
+
+    #[test]
     fn refreshing_labels_does_not_restart_the_tunnel() {
         let old = group("trojan://fake@proxy.example:443#Latvia", &V::Null).unwrap();
         let new = group("trojan://fake@proxy.example:443#Germany", &old).unwrap();
@@ -904,7 +961,8 @@ mod tests {
     }
     #[test]
     fn real_core_validates_import_and_saved_rules() {
-        let Some(binary) = std::env::var_os("SING_BOX") else {
+        let (Some(binary), Some(_)) = (std::env::var_os("SING_BOX"), std::env::var_os("XRAY"))
+        else {
             return;
         };
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());

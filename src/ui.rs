@@ -638,8 +638,9 @@ impl Ui {
                         .filter(|v| {
                             q.is_empty()
                                 || format!(
-                                    "{} {} {} {} {}",
+                                    "{} {} {} {} {} {}",
                                     s(&v["name"]),
+                                    s(&v["core"]),
                                     s(&v["protocol"]),
                                     s(&v["transport"]),
                                     s(&v["security"]),
@@ -811,7 +812,7 @@ impl Ui {
                             r.right_top() + vec2(-98., 24.),
                         );
                         limited(&p, title, &flagless(name), 14., t.text);
-                        let info = ["protocol", "transport", "security"]
+                        let info = ["protocol", "transport", "security", "core"]
                             .map(|k| s(&v[k]))
                             .into_iter()
                             .filter(|v| !v.is_empty())

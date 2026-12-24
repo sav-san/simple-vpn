@@ -109,8 +109,15 @@ fn strategy(cfg: &V, session: u64) -> Strategy {
     if session == 0 || cfg["mode"] == "direct" {
         return Strategy::Off;
     }
+    // With Xray, global totals include both the original flow and its
+    // encrypted uplink. Only count the original VPN selector chain.
+    let all = if cfg["bridge"] == true {
+        Strategy::Split
+    } else {
+        Strategy::All
+    };
     if cfg["mode"] == "vpn" {
-        return Strategy::All;
+        return all;
     }
     let fallback = cfg["defaultRoute"].as_str().unwrap_or("vpn");
     if cfg["rules"]
@@ -119,7 +126,7 @@ fn strategy(cfg: &V, session: u64) -> Strategy {
     {
         Strategy::Split
     } else if fallback == "vpn" {
-        Strategy::All
+        all
     } else {
         Strategy::Off
     }
@@ -375,6 +382,9 @@ mod tests {
         let cfg = json!({"mode":"mixed","defaultRoute":"direct","rules":[{"action":"vpn"}]});
         assert!(strategy(&cfg, 1) == Strategy::Split);
         assert!(strategy(&cfg, 0) == Strategy::Off);
+        assert!(strategy(&json!({"bridge":true,"mode":"vpn"}), 1) == Strategy::Split);
+        assert!(strategy(&json!({"bridge":true,"mode":"mixed"}), 1) == Strategy::Split);
+        assert!(strategy(&json!({"bridge":true,"mode":"direct"}), 1) == Strategy::Off);
         let mut history = Traffic::default();
         let now = crate::now();
         for i in [0u64, 1] {

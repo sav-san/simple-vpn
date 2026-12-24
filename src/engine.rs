@@ -1,11 +1,15 @@
-//! sing-box child lifecycle and authenticated, loopback-only controller.
+//! Network core lifecycle and authenticated, loopback-only controller.
+mod bridge;
+mod selection;
+#[cfg(all(test, not(windows)))]
+mod switch_test;
 use crate::config;
 use rand::{rngs::OsRng, RngCore};
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
     redirect,
 };
-use serde_json::{json, Value as V};
+use serde_json::Value as V;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -55,7 +59,11 @@ struct Process {
     _job: std::os::windows::io::OwnedHandle,
 }
 impl Process {
-    fn launch(binary: &Path, mode: &str, cfg: &V) -> Result<Self, String> {
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn launch(binary: &Path, args: &[&str], cfg: &V) -> Result<Self, String> {
         let mut command = Command::new(binary);
         #[cfg(windows)]
         {
@@ -63,16 +71,16 @@ impl Process {
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
         let mut child = command
-            .args([mode, "-c", "stdin"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(if mode == "run" {
+            .stderr(if args == ["run", "-c", "stdin"] {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
             .spawn()
-            .map_err(|_| "Не удалось запустить ядро sing-box.")?;
+            .map_err(|_| "Не удалось запустить сетевое ядро. Проверьте установку приложения.")?;
         #[cfg(windows)]
         let job = attach_job(&child).map_err(|_| {
             let _ = child.kill();
@@ -137,8 +145,15 @@ impl Diagnostics {
     }
 }
 
+struct Running {
+    xray: Option<Process>,
+    sing: Process,
+}
+
 pub struct Engine {
-    process: Mutex<Option<Process>>,
+    process: Mutex<Option<Running>>,
+    selection: Mutex<()>,
+    pub(crate) uses_xray: bool,
     pub(crate) proxy_port: Option<u16>,
     client: Client,
     controller: String,
@@ -151,8 +166,19 @@ impl Engine {
         let ids: Vec<_> = config::servers(cfg)
             .filter_map(|s| s["id"].as_str().map(str::to_owned))
             .collect();
-        let config = config::build(cfg, false, &ids, 33421, "check-only")?;
-        let mut process = Process::launch(binary, "check", &config)?;
+        let mut config = config::build(cfg, false, &ids, 33421, "check-only")?;
+        if let Some(bridge) = bridge::Bridge::prepare(&mut config)? {
+            Self::check(
+                &bridge::binary(binary),
+                &["run", "-test", "-config", "stdin:"],
+                &bridge.config,
+            )?;
+        }
+        Self::check(binary, &["check", "-c", "stdin"], &config)
+    }
+
+    fn check(binary: &Path, args: &[&str], cfg: &V) -> Result<(), String> {
+        let mut process = Process::launch(binary, args, cfg)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             match process.child.try_wait() {
@@ -176,7 +202,7 @@ impl Engine {
         let mut bytes = [0u8; 32];
         OsRng.try_fill_bytes(&mut bytes).map_err(|_| START_ERR)?;
         let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let config = config::build(cfg, probe_only, allowed, port, &secret)?;
+        let mut config = config::build(cfg, probe_only, allowed, port, &secret)?;
         let proxy_port = config["inbounds"]
             .as_array()
             .unwrap()
@@ -192,8 +218,14 @@ impl Engine {
         if cancelled() {
             return Err(START_ERR.into());
         }
+        let xray = bridge::Bridge::prepare(&mut config)?
+            .map(|bridge| bridge.start(binary, &cancelled))
+            .transpose()?;
+        if cancelled() {
+            return Err(START_ERR.into());
+        }
         drop(listener);
-        let mut process = Process::launch(binary, "run", &config)?;
+        let mut process = Process::launch(binary, &["run", "-c", "stdin"], &config)?;
         let diagnostics = Arc::new(Diagnostics::default());
         let observer = Arc::clone(&diagnostics);
         let stderr = process.child.stderr.take().ok_or(START_ERR)?;
@@ -205,7 +237,12 @@ impl Engine {
             }
         });
         let engine = Arc::new(Self {
-            process: Mutex::new(Some(process)),
+            uses_xray: xray.is_some(),
+            selection: Mutex::new(()),
+            process: Mutex::new(Some(Running {
+                xray,
+                sing: process,
+            })),
             proxy_port,
             client,
             controller: format!("http://127.0.0.1:{port}"),
@@ -248,7 +285,7 @@ impl Engine {
             .lock()
             .unwrap()
             .as_mut()
-            .is_some_and(|p| matches!(p.child.try_wait(), Ok(None)))
+            .is_some_and(|p| p.sing.alive() && p.xray.as_mut().is_none_or(Process::alive))
     }
     pub fn take_incident(&self) -> bool {
         self.diagnostics.incident.swap(false, Ordering::AcqRel)
@@ -299,31 +336,12 @@ impl Engine {
         )?;
         Ok(())
     }
-
-    pub fn select(&self, id: &str) -> Result<(), String> {
-        self.request(
-            self.client
-                .put(format!("{}/proxies/VPN", self.controller))
-                .json(&json!({"name":id})),
-            3000,
-        )?;
-        let mut selected = self.diagnostics.selected.lock().unwrap();
-        let switched = !selected.is_empty() && *selected != id;
-        *selected = id.to_owned();
-        self.diagnostics.incident.store(false, Ordering::Release);
-        drop(selected);
-        if switched {
-            // Protected DoH keeps the same tag across exits. A failed cache
-            // flush must not report a successful selector change as failed.
-            let _ = self.flush_dns();
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn diagnostics_are_filtered() {
         let d = Diagnostics::default();
@@ -352,8 +370,8 @@ mod tests {
         }
         let engine = Engine::start(binary, &cfg, true, &["allowed".into()], || false).unwrap();
         assert_eq!(engine.get("/proxies/VPN", 1000).unwrap()["now"], "WAIT");
-        assert!(engine.select("unavailable").is_err());
-        engine.select("allowed").unwrap();
+        assert!(engine.select("unavailable", || unreachable!()).is_err());
+        engine.select("allowed", || unreachable!()).unwrap();
         engine.flush_dns().unwrap();
         assert_eq!(engine.get("/proxies/VPN", 1000).unwrap()["now"], "allowed");
         assert_eq!(engine.connections().unwrap()["downloadTotal"], 0);

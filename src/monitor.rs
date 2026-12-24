@@ -30,7 +30,7 @@ impl Backend for Engine {
         Engine::probe(self, id)
     }
     fn select(&self, id: &str) -> Result<(), String> {
-        Engine::select(self, id)
+        Engine::select(self, id, || self.probe("VPN") >= 0)
     }
 }
 
@@ -70,6 +70,13 @@ impl Default for State {
 
 impl State {
     fn update(&mut self, phase: &'static str, reason: &'static str) {
+        // The timer belongs to the VPN session, not the current exit.
+        // Switching or confirming a transient failure keeps the session alive.
+        match phase {
+            "online" if self.started == 0 => self.started = now(),
+            "offline" | "stopped" => self.started = 0,
+            _ => {}
+        }
         self.phase = phase;
         self.reason = reason;
     }
@@ -167,7 +174,6 @@ impl Monitor {
         s.next_at = 0;
         s.check = V::Null;
         s.active = None;
-        s.started = 0;
         s.update("stopped", "Отключено");
     }
     fn cancelled(&self) -> bool {
@@ -209,16 +215,20 @@ impl Monitor {
         if !self.ids.iter().any(|key| key == id) {
             return Err("Сервер не найден.".into());
         }
-        let _guard = self.operation.lock().unwrap();
-        let old = {
+        let (_guard, old) = {
             let mut s = self.state.lock().unwrap();
             if s.cancelled {
                 return Err(CANCELLED.into());
             }
+            // Don't queue a stale click behind a full round of automatic
+            // probes while the service's command gate is occupied.
+            let guard = self.operation.try_lock().map_err(|_| {
+                "Идёт проверка или выбор сервера. Повторите выбор после завершения."
+            })?;
             let old = (s.phase, s.reason);
             s.update("switching", "Проверяем выбранный сервер");
             s.begin("manual");
-            old
+            (guard, old)
         };
         let delay = self.backend.probe(id);
         let ok = delay >= 0 && self.activate(id, "Сервер выбран вручную", None);
@@ -322,9 +332,6 @@ impl Monitor {
         if s.cancelled {
             return false;
         }
-        if s.active.as_deref() != Some(id) {
-            s.started = now();
-        }
         s.active = Some(id.to_owned());
         s.running = true;
         s.quiet_until = 0;
@@ -377,7 +384,6 @@ impl Monitor {
         let mut s = self.state.lock().unwrap();
         if !s.cancelled {
             s.active = None;
-            s.started = 0;
             s.update("offline", "Нет доступных серверов.");
             if let Some(notices) = &self.notices {
                 notices.failed();
@@ -392,16 +398,16 @@ impl Monitor {
     }
 
     fn tick_at(&self, source: &str, at: u64) {
-        let Ok(_guard) = self.operation.try_lock() else {
-            return;
-        };
-        let active = {
+        let (_guard, active) = {
             let mut s = self.state.lock().unwrap();
+            let Ok(guard) = self.operation.try_lock() else {
+                return;
+            };
             let Some(kind) = s.should_check(source, at) else {
                 return;
             };
             s.begin(kind);
-            s.active.clone()
+            (guard, s.active.clone())
         };
         if let Some(id) = active {
             let delay = self.backend.probe(&id);
@@ -483,6 +489,94 @@ mod tests {
     fn due(m: &Monitor) {
         m.tick_at("", deadline(m));
     }
+    #[test]
+    fn timer_survives_manual_and_automatic_exit_changes() {
+        let (f, m) = fixture(true);
+        m.start().unwrap();
+        assert!(m.snapshot()["started"].as_u64().unwrap() > 0);
+        // A sentinel avoids relying on two calls to now() landing on different ticks.
+        m.state.lock().unwrap().started = 123;
+        m.manual("b").unwrap();
+        assert_eq!(m.snapshot()["activeId"], "b");
+        assert_eq!(m.snapshot()["started"], 123);
+        *f.reject.lock().unwrap() = Some("c".into());
+        assert!(m.manual("c").is_err());
+        assert_eq!(m.snapshot()["activeId"], "b");
+        assert_eq!(m.snapshot()["started"], 123);
+        assert_eq!(m.snapshot()["phase"], "online");
+        f.set("b", &[-1]);
+        due(&m);
+        due(&m);
+        assert_eq!(m.snapshot()["activeId"], "a");
+        assert_eq!(m.snapshot()["started"], 123);
+        m.stop();
+        assert_eq!(m.snapshot()["started"], 0);
+    }
+
+    #[test]
+    fn switching_publishes_only_confirmed_exits_and_stop_wins() {
+        use std::{sync::mpsc, time::Duration};
+        struct Paused {
+            entered: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Backend for Paused {
+            fn probe(&self, _: &str) -> i64 {
+                10
+            }
+            fn select(&self, id: &str) -> Result<(), String> {
+                if id == "b" {
+                    self.entered.send(()).unwrap();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                Ok(())
+            }
+        }
+        for cancel in [false, true] {
+            let (entered, waiting) = mpsc::channel();
+            let (resume, gate) = mpsc::channel();
+            let m = Monitor::with_backend(
+                Arc::new(Paused {
+                    entered,
+                    resume: Mutex::new(gate),
+                }),
+                vec!["a".into(), "b".into()],
+                true,
+                None,
+            );
+            m.manual("a").unwrap();
+            let before = m.snapshot();
+            let other = m.clone();
+            let worker = std::thread::spawn(move || other.manual("b"));
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            m.tick("network");
+            assert!(m.manual("a").is_err());
+            let pending = m.snapshot();
+            assert_eq!(pending["phase"], "switching");
+            assert_eq!(pending["activeId"], "a");
+            assert_eq!(pending["started"], before["started"]);
+            if cancel {
+                m.stop();
+            }
+            resume.send(()).unwrap();
+            assert_eq!(worker.join().unwrap().is_err(), cancel);
+            let after = m.snapshot();
+            if cancel {
+                assert_eq!(after["phase"], "stopped");
+                assert!(after["activeId"].is_null());
+                assert_eq!(after["started"], 0);
+            } else {
+                assert_eq!(after["phase"], "online");
+                assert_eq!(after["activeId"], "b");
+                assert_eq!(after["started"], before["started"]);
+            }
+        }
+    }
+
     #[test]
     fn no_popup_for_user_actions_or_routine_health_checks() {
         let (backend, _) = fixture(true);
@@ -581,6 +675,7 @@ mod tests {
             let s = m.snapshot();
             assert_eq!(s["activeId"], V::Null);
             assert_eq!(s["phase"], "offline");
+            assert_eq!(s["started"], 0);
             assert_eq!(
                 deadline(&m) - s["check"]["finished"].as_u64().unwrap(),
                 expected
@@ -592,6 +687,7 @@ mod tests {
         *f.reject.lock().unwrap() = Some("b".into());
         m.tick("network");
         assert_eq!(m.snapshot()["activeId"], "a");
+        assert!(m.snapshot()["started"].as_u64().unwrap() > 0);
     }
     #[test]
     fn manual_connection_stays_pinned() {
@@ -604,10 +700,12 @@ mod tests {
         due(&m);
         due(&m);
         assert_eq!(m.snapshot()["phase"], "offline");
+        assert_eq!(m.snapshot()["started"], 0);
         f.set("a", &[8]);
         due(&m);
         assert_eq!(*f.selected.lock().unwrap(), vec!["a"]);
         assert_eq!(m.snapshot()["phase"], "online");
+        assert!(m.snapshot()["started"].as_u64().unwrap() > 0);
     }
     #[test]
     fn separate_list_test_keeps_active_deadline_and_selection() {

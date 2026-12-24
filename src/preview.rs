@@ -237,7 +237,7 @@ fn fixture(now: u64) -> Value {
     let servers:Vec<_>=names.iter().zip([23,36,39,47,51,55,60,74,89,101]).enumerate().map(|(i,(name,ping))|{
         let id=format!("s{i}");
         pings[&id]=json!(ping);
-        json!({"id":id,"name":name,"protocol":"vless","transport":"tcp","security":"Reality","eligible":true})
+        json!({"id":id,"name":name,"protocol":"vless","transport":"tcp","security":"Reality","core":"Xray","eligible":true})
     }).collect();
     json!({
         "groups":[{"id":"g0","title":"Europe Network","updated":now,"servers":servers,"remote":true,
@@ -265,6 +265,10 @@ fn preview() {
     let mut app = Preview::default();
     app.frame(&state, &data, vec![], None);
     app.frame(&state, &data, vec![], Some(""));
+    let mut switching = state.clone();
+    switching["phase"] = json!("switching");
+    switching["check"] = json!({"started":now-180,"kind":"manual"});
+    app.frame(&switching, &data, vec![], Some("-Switching"));
     app.click(&state, &data, pos2(32., 189.));
     app.frame(&state, &data, vec![], Some("-Rules"));
     app.click(&state, &data, pos2(32., 279.));

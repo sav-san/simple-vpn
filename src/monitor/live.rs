@@ -12,7 +12,7 @@ impl Backend for Loopback {
         self.0.probe_url(id, URL)
     }
     fn select(&self, id: &str) -> Result<(), String> {
-        self.0.select(id)
+        self.0.select(id, || self.probe("VPN") >= 0)
     }
 }
 
@@ -106,7 +106,7 @@ fn sing_box_failover_and_recovery() {
     );
     assert!(next(&restored["id"]).is_null());
     let hits = peers.online("");
-    assert_eq!(hits["backup"], 5);
+    assert_eq!(hits["backup"], 6);
     assert_eq!(hits["slow"], 4);
 
     due();
