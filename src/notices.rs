@@ -133,7 +133,8 @@ impl Session {
             _ => None,
         })
     }
-    pub fn connected(&self, id: &str, ping: i64) {
+    pub fn connected(&self, id: &str, ping: impl Into<Option<i64>>) {
+        let ping = ping.into();
         self.update(|phase| {
             let title = match *phase {
                 Phase::Recovering => "✅ Соединение восстановлено",
@@ -146,7 +147,11 @@ impl Session {
                 .get(id)
                 .map(|name| pretty_name(name))
                 .unwrap_or_else(|| "Сервер".into());
-            Some((title, format!("{name}  ·  Пинг {ping} мс")))
+            let detail = match ping {
+                Some(ms) => format!("{name}  ·  Пинг {ms} мс"),
+                None => format!("{name}  ·  Сервер не менялся"),
+            };
+            Some((title, detail))
         })
     }
     pub fn manual(&self) {

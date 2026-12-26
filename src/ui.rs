@@ -393,7 +393,7 @@ impl Ui {
                 }
                 self.navigation(ui, h, t);
                 if let Some((when, msg)) = &self.toast {
-                    if when.elapsed().as_millis() < 4500 && self.dialog.is_empty() {
+                    if when.elapsed().as_millis() < 9000 && self.dialog.is_empty() {
                         let g = ui.painter().layout(
                             msg.clone(),
                             FontId::proportional(14.),

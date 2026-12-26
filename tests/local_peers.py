@@ -24,9 +24,14 @@ def headers(stream):
 class Peer(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(4)
-        if not headers(self.request).startswith(b"CONNECT 127.0.0.1:44543 "):
+        line = headers(self.request)
+        if line.startswith(b"CONNECT 127.0.0.1:44543 "):
+            online = self.server.up
+        elif line.startswith(b"CONNECT 127.0.0.1:44544 "):
+            online = self.server.alternate
+        else:
             return
-        if not self.server.up:
+        if not online:
             self.request.sendall(b"HTTP/1.1 503 Offline\r\nConnection: close\r\n\r\n")
             return
         time.sleep(self.server.delay)
@@ -61,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix="simplevpn-peers-") as directory:
         peer = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Peer)
         peer.daemon_threads = True
         peer.tls = tls
-        peer.up = True
+        peer.up = peer.alternate = True
         peer.hits = 0
         peer.delay = delay
         peers[name] = peer
@@ -72,4 +77,5 @@ with tempfile.TemporaryDirectory(prefix="simplevpn-peers-") as directory:
         online = line.split()
         for name, peer in peers.items():
             peer.up = name in online
+            peer.alternate = peer.up or name + "-alt" in online
         print(json.dumps({k: v.hits for k, v in peers.items()}), flush=True)

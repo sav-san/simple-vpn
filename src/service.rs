@@ -88,10 +88,15 @@ fn public(cfg: &V) -> V {
 fn routing_changed(old: &V, fresh: &V) -> bool {
     let a = list(&old["servers"]);
     let b = list(&fresh["servers"]);
+    // A provider can reorder an otherwise unchanged list at each refresh.
+    // The live selector and the monitor refer to exits by ID, not position.
+    let by_id: HashMap<_, _> = a.iter().map(|s| (text(&s["id"]), s)).collect();
     a.len() != b.len()
-        || a.iter()
-            .zip(b)
-            .any(|(x, y)| x["id"] != y["id"] || eligible(x) != eligible(y))
+        || b.iter().any(|s| {
+            by_id.get(text(&s["id"])).is_none_or(|prev| {
+                eligible(prev) != eligible(s) || prev["outbound"] != s["outbound"]
+            })
+        })
 }
 // Versions before 0.2.4 ignored non-default REALITY spider paths in
 // links. Retain the selected endpoint on the first subscription refresh
@@ -1444,6 +1449,21 @@ mod tests {
         assert_eq!(refreshed_selection(&old, &variants, id), *id);
     }
 
+    #[test]
+    fn subscription_reordering_does_not_restart_the_tunnel() {
+        let old = group(
+            "trojan://fake@proxy.example:443#Latvia\ntrojan://fake@other.example:443#Germany",
+            &V::Null,
+        )
+        .unwrap();
+        let mut new = old.clone();
+        let rows = new["servers"].as_array_mut().unwrap();
+        assert_eq!(rows.len(), 2);
+        rows.reverse();
+        assert!(!routing_changed(&old, &new));
+        new["servers"][0]["outbound"]["server_port"] = json!(444);
+        assert!(routing_changed(&old, &new));
+    }
     #[test]
     fn refreshing_labels_does_not_restart_the_tunnel() {
         let old = group("trojan://fake@proxy.example:443#Latvia", &V::Null).unwrap();

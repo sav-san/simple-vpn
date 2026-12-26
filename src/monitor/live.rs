@@ -11,6 +11,17 @@ impl Backend for Loopback {
     fn probe(&self, id: &str) -> i64 {
         self.0.probe_url(id, URL)
     }
+    fn check(&self, id: &str, alternate: bool) -> Probe {
+        let url = if alternate {
+            "https://127.0.0.1:44544/generate_204"
+        } else {
+            URL
+        };
+        self.0.check_url(id, url, 1600)
+    }
+    fn downloads(&self, id: &str) -> Option<Downloads> {
+        self.0.downloads(id)
+    }
     fn select(&self, id: &str) -> Result<(), String> {
         self.0.select(id, || self.probe("VPN") >= 0)
     }
@@ -74,7 +85,13 @@ fn sing_box_failover_and_recovery() {
     let monitor =
         Monitor::with_backend(Arc::new(Loopback(engine.clone())), ids, true, Some(session));
     let next = |ack: &V| inbox.next(ack, std::time::Duration::ZERO);
-    let due = || monitor.tick_at("", monitor.snapshot()["check"]["nextAt"].as_u64().unwrap());
+    let due = || {
+        monitor.tick_at(
+            "",
+            monitor.snapshot()["check"]["nextAt"].as_u64().unwrap(),
+            Instant::now() + Duration::from_secs(2),
+        )
+    };
 
     monitor.start().unwrap();
     assert_eq!(monitor.snapshot()["activeId"], "fast");
@@ -89,6 +106,16 @@ fn sing_box_failover_and_recovery() {
     assert_eq!(monitor.snapshot()["phase"], "degraded");
     assert!(next(&initial["id"]).is_null());
     assert_eq!(monitor.snapshot()["activeId"], "fast");
+    // Only the second HTTPS endpoint is working on the current exit.
+    peers.online("backup slow fast-alt");
+    due();
+    assert_eq!(monitor.snapshot()["activeId"], "fast");
+    assert_eq!(monitor.snapshot()["phase"], "online");
+    assert!(next(&V::Null).is_null());
+    // With both endpoints down, fail over after confirmation.
+    peers.online("backup slow");
+    due();
+    assert_eq!(monitor.snapshot()["phase"], "degraded");
     due();
     assert_eq!(monitor.snapshot()["activeId"], "backup");
     assert!(engine.probe_url("VPN", URL) >= 0);

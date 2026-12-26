@@ -152,9 +152,20 @@ struct Running {
     sing: Process,
 }
 
+const PRIMARY: &str = "https://www.gstatic.com/generate_204";
+const SECONDARY: &str = "https://cp.cloudflare.com/generate_204";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Probe {
+    Reached(i64),
+    Failed,
+    Unknown,
+}
+
 pub struct Engine {
     process: Mutex<Option<Running>>,
     selection: Mutex<()>,
+    preserve_dns: bool,
     pub(crate) uses_xray: bool,
     pub(crate) proxy_port: Option<u16>,
     client: Client,
@@ -277,6 +288,7 @@ impl Engine {
         let engine = Arc::new(Self {
             uses_xray: xray.is_some(),
             selection: Mutex::new(()),
+            preserve_dns: crate::kill::has_direct_route(cfg) || cfg["mode"] == "direct",
             process: Mutex::new(Some(Running {
                 lease: None,
                 xray,
@@ -351,22 +363,22 @@ impl Engine {
     pub fn take_incident(&self) -> bool {
         self.diagnostics.incident.swap(false, Ordering::AcqRel)
     }
-    fn request(&self, req: RequestBuilder, ms: u64) -> Result<Response, String> {
+    fn send(&self, req: RequestBuilder, ms: u64) -> Result<Response, String> {
         if !self.alive() {
             return Err("Ядро остановлено.".into());
         }
         req.bearer_auth(&self.secret)
             .timeout(Duration::from_millis(ms))
             .send()
-            .map_err(|_| API_ERR)
-            .and_then(|r| {
-                if r.status().is_success() {
-                    Ok(r)
-                } else {
-                    Err(API_ERR)
-                }
-            })
-            .map_err(str::to_owned)
+            .map_err(|_| API_ERR.to_owned())
+    }
+    fn request(&self, req: RequestBuilder, ms: u64) -> Result<Response, String> {
+        let response = self.send(req, ms)?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(API_ERR.to_owned())
+        }
     }
     fn get(&self, route: &str, ms: u64) -> Result<V, String> {
         self.request(self.client.get(format!("{}{route}", self.controller)), ms)?
@@ -377,19 +389,53 @@ impl Engine {
         self.get("/connections", 1400)
     }
     pub fn probe(&self, id: &str) -> i64 {
-        self.probe_url(id, "https://www.gstatic.com/generate_204")
+        self.probe_url(id, PRIMARY)
     }
     pub(crate) fn probe_url(&self, id: &str, url: &str) -> i64 {
+        match self.check_url(id, url, 4200) {
+            Probe::Reached(delay) => delay,
+            _ => -1,
+        }
+    }
+    pub(crate) fn health(&self, id: &str, alternate: bool) -> Probe {
+        if alternate {
+            // Give a congested but working route the full normal timeout
+            // on its last chance before failover.
+            self.check_url(id, SECONDARY, 4200)
+        } else {
+            self.check_url(id, PRIMARY, 1600)
+        }
+    }
+    pub(crate) fn check_url(&self, id: &str, url: &str, timeout: u64) -> Probe {
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("timeout", "4200")
+            .append_pair("timeout", &timeout.to_string())
             .append_pair("url", url)
             .finish();
-        self.get(&format!("/proxies/{id}/delay?{query}"), 5000)
-            .ok()
-            .and_then(|v| v["delay"].as_i64())
-            .unwrap_or(-1)
+        let req = self
+            .client
+            .get(format!("{}/proxies/{id}/delay?{query}", self.controller));
+        let Ok(response) = self.send(req, timeout + 800) else {
+            return Probe::Unknown;
+        };
+        // A busy local API or malformed response says nothing about the
+        // remote route. sing-box returns 503/504 for a failed URL test.
+        match response.status().as_u16() {
+            503 | 504 => Probe::Failed,
+            200 => response
+                .json::<V>()
+                .ok()
+                .and_then(|v| v["delay"].as_i64())
+                .filter(|d| *d >= 0)
+                .map(Probe::Reached)
+                .unwrap_or(Probe::Unknown),
+            _ => Probe::Unknown,
+        }
     }
     fn flush_dns(&self) -> Result<(), String> {
+        // This API flushes the entire cache, including direct routes.
+        if self.preserve_dns {
+            return Ok(());
+        }
         self.request(
             self.client
                 .post(format!("{}/cache/dns/flush", self.controller)),

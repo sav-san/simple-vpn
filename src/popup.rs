@@ -49,8 +49,8 @@ pub fn show(title: &str, detail: &str) {
 }
 
 const CLASS: *const u16 = w!("SimpleVPN.StatusPopup");
-const LIFETIME: Duration = Duration::from_secs(5);
-const MIN_READ: Duration = Duration::from_millis(2100);
+const LIFETIME: Duration = Duration::from_secs(10);
+const MIN_READ: Duration = Duration::from_millis(4200);
 
 unsafe fn worker(rx: Receiver<Notice>) {
     let instance = GetModuleHandleW(null());
@@ -68,7 +68,7 @@ unsafe fn worker(rx: Receiver<Notice>) {
     let mut next = None;
     while let Some(notice) = next.take().or_else(|| rx.recv().ok()) {
         // Avoid replaying an obsolete notification after sleep or a burst.
-        if notice.queued_at.elapsed() > Duration::from_secs(12) {
+        if notice.queued_at.elapsed() > Duration::from_secs(24) {
             continue;
         }
         // Prefer the active monitor. rcWork excludes the taskbar and other app bars.
