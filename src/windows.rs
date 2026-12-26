@@ -38,6 +38,13 @@ pub fn dispatch() -> Result<()> {
         Some("--service") => service_dispatcher::start(NAME, ffi_main)?,
         Some("--proxy-watch") => crate::proxy_watch::run()?,
         Some("--install-service") => install()?,
+        Some("--recover-network") => emergency_unlock()?,
+        Some("--unlock-network") => {
+            if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } == 0 {
+                return Err("Administrator privileges required".into());
+            }
+            crate::kill::unlock(&agent().join("private/kill-switch.json"))?;
+        }
         Some("--prepare-upgrade") => prepare_upgrade()?,
         Some("--remove-service") => remove()?,
         Some("--uninstall") => {
@@ -103,6 +110,7 @@ fn service_main(_: Vec<OsString>) {
         status(ServiceState::Stopped, 13);
         return;
     };
+    svc.restore_protection();
     let control = svc.clone();
     if channel::serve(&endpoint(), move |cmd, data| control.command(cmd, data)).is_err() {
         status(ServiceState::Stopped, 5);
@@ -179,7 +187,7 @@ fn install() -> Result<()> {
         error_control: ServiceErrorControl::Normal,
         executable_path: std::env::current_exe()?,
         launch_arguments: vec!["--service".into()],
-        dependencies: vec![],
+        dependencies: vec![ServiceDependency::Service(OsString::from("BFE"))],
         account_name: None,
         account_password: None,
     };
@@ -219,7 +227,67 @@ fn install() -> Result<()> {
     }
     Ok(())
 }
+fn emergency_unlock() -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::{
+        core::w,
+        Win32::UI::{
+            Shell::{IsUserAnAdmin, ShellExecuteW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    if unsafe { IsUserAnAdmin() } == 0 {
+        let path: Vec<u16> = std::env::current_exe()?
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let launch = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                w!("runas"),
+                path.as_ptr(),
+                w!("--recover-network"),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if launch as usize <= 32 {
+            return Err("Elevation failed".into());
+        }
+        return Ok(());
+    }
+    let ask=rfd::MessageDialog::new()
+        .set_title("SimpleVPN · Восстановление сети")
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .set_description("Отключить Kill Switch для всех пользователей компьютера? Если служба не отвечает, она будет остановлена. Приложения смогут выходить в интернет напрямую, и сайты увидят ваш настоящий IP.")
+        .show();
+    if ask != rfd::MessageDialogResult::Yes {
+        return Ok(());
+    }
+    let result = (|| -> Result<&str> {
+        if channel::request(&endpoint(), "killSwitch", json!(false))
+            .is_ok_and(|v| v["killSwitch"] == false && v["killError"].is_null())
+            && !crate::kill::inspect()?
+        {
+            return Ok("Kill Switch выключен. Прямой доступ в интернет разрешён.");
+        }
+        stop_registered(false)?;
+        crate::kill::unlock(&agent().join("private/kill-switch.json"))?;
+        Ok("Фильтры SimpleVPN удалены. Для запуска службы перезагрузите компьютер.")
+    })();
+    rfd::MessageDialog::new().set_title("SimpleVPN")
+        .set_description(*result.as_ref().unwrap_or(&"Не удалось подтвердить снятие блокировки. Проверьте службу BFE и повторите восстановление с правами администратора."))
+        .show();
+    result.map(|_| ())
+}
+
 fn remove() -> Result<()> {
+    stop_registered(true)
+}
+
+fn stop_registered(delete: bool) -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let access = ServiceAccess::STOP
         | ServiceAccess::QUERY_CONFIG
@@ -288,7 +356,9 @@ fn remove() -> Result<()> {
             return Err("Proxy restoration timeout".into());
         }
     }
-    service.delete()?;
+    if delete {
+        service.delete()?;
+    }
     Ok(())
 }
 struct Handle(HANDLE);

@@ -5,6 +5,7 @@ use crate::{
     config::{servers, sorted_rules, Connection},
     eligibility::eligible,
     engine::Engine,
+    kill::{self, Protection},
     monitor::Monitor,
     notices::{Inbox, Session},
     now, profiles,
@@ -172,6 +173,7 @@ struct Live {
     monitor: Arc<Monitor>,
 }
 struct Inner {
+    protection: Protection,
     cfg: V,
     visible: V,
     serial: u64,
@@ -224,6 +226,14 @@ impl ProxyReport {
     }
 }
 impl Inner {
+    fn effective(&self) -> V {
+        let mut cfg = self.cfg.clone();
+        self.protection.apply(&mut cfg);
+        cfg
+    }
+    fn direct(&self) -> bool {
+        !self.protection.enabled && self.cfg["mode"] == "direct"
+    }
     fn proxy_wanted(&self) -> bool {
         self.wanted && matches!(text(&self.cfg["connection"]), "proxy" | "both")
     }
@@ -277,6 +287,9 @@ impl Inner {
     }
     fn state(&self) -> V {
         let mut v = self.visible.clone();
+        self.protection.apply(&mut v);
+        v["killReady"] = json!(self.protection.ready());
+        v["killError"] = json!(self.protection.error);
         let snap = self
             .live
             .as_ref()
@@ -338,8 +351,10 @@ impl Service {
         // Drop the abandoned 0.2.2 site list on the next settings write.
         if let Some(obj) = cfg.as_object_mut() {
             obj.remove("httpsHosts");
+            obj.remove("killSwitch");
         }
         let mut i = Inner {
+            protection: Protection::default(),
             visible: public(&cfg),
             cfg,
             serial: 0,
@@ -372,6 +387,111 @@ impl Service {
             traffic: Mutex::new(Traffic::default()),
         }))
     }
+    fn marker(&self) -> PathBuf {
+        self.file.with_file_name("kill-switch.json")
+    }
+
+    // Only the SCM service initializes WFP. The installer also validates
+    // stored profiles with load(), which must never touch a running policy.
+    pub fn restore_protection(&self) {
+        self.inner.lock().unwrap().protection = kill::restore(&self.marker());
+    }
+
+    fn set_protection(self: &Arc<Self>, enabled: bool) -> R<V> {
+        // Acquire locks in launch -> inner order. A previous launcher cannot
+        // race this transition or leave temporary WFP permits behind.
+        let _launch = self.launch.lock().unwrap();
+        let mut i = self.inner.lock().unwrap();
+        if enabled && i.protection.ready() && kill::verify().is_ok() {
+            return Ok(i.state());
+        }
+        let resume = i.wanted;
+        let marker = self.marker();
+        // Install the complete deny policy *before* touching any live route.
+        // On failed activation never report that the machine is protected.
+        if enabled {
+            if let Err(e) = kill::activate() {
+                if i.protection.enabled || kill::inspect().unwrap_or(true) {
+                    i.cancel_test();
+                    i.halt();
+                    i.protection = Protection {
+                        enabled: true,
+                        error: Some(e.clone()),
+                    };
+                } else {
+                    // A rolled back first attempt did not change Windows.
+                    // Keep the ordinary controls available for another try.
+                    i.protection = Protection::default();
+                }
+                i.log(&e);
+                return Err(e);
+            }
+        }
+        i.cancel_test();
+        i.halt();
+        let result = if enabled {
+            channel::atomic(&marker, &json!(true))
+        } else {
+            kill::unlock(&marker)
+        };
+        if let Err(e) = result {
+            i.protection = Protection {
+                enabled: true,
+                error: Some(e.clone()),
+            };
+            return Err(e);
+        }
+        i.protection = Protection {
+            enabled,
+            error: None,
+        };
+        i.log(if enabled {
+            "Kill Switch включён. Прямые маршруты приостановлены."
+        } else {
+            "Kill Switch выключен. Прежние маршруты восстановлены."
+        });
+        if resume {
+            self.run(&mut i);
+        }
+        Ok(i.state())
+    }
+
+    fn audit_protection(self: &Arc<Self>) {
+        let Ok(_gate) = self.commands.try_lock() else {
+            return;
+        };
+        let mut i = self.inner.lock().unwrap();
+        if !i.protection.enabled {
+            if i.protection.error.is_some() {
+                i.protection = kill::restore(&self.marker());
+                if i.protection.error.is_none() && i.wanted {
+                    self.run(&mut i);
+                }
+            }
+            return;
+        }
+        if kill::verify().is_ok() && i.protection.error.is_none() {
+            return;
+        }
+        // Reinstall atomically if BFE was reset. Never resume the unprotected
+        // configuration as a response to a policy error.
+        let repair = kill::activate();
+        let resume = i.wanted;
+        i.cancel_test();
+        i.halt();
+        i.protection.error = repair.err();
+        if i.protection.ready() {
+            i.log("Фильтры Kill Switch восстановлены.");
+            if resume {
+                self.run(&mut i);
+            }
+        } else {
+            i.wanted = resume;
+            i.pending = json!({"phase":"offline","reason":kill::UNCONFIRMED});
+            i.log(kill::UNCONFIRMED);
+        }
+    }
+
     pub fn shutdown(&self) {
         let mut i = self.inner.lock().unwrap();
         i.cancel_test();
@@ -396,7 +516,12 @@ impl Service {
         }
     }
     fn run(self: &Arc<Self>, i: &mut Inner) {
-        let cfg = i.cfg.clone();
+        if i.protection.check().is_err() {
+            i.wanted = true;
+            i.pending = json!({"phase":"offline","reason":kill::UNCONFIRMED});
+            return;
+        }
+        let cfg = i.effective();
         let auto = cfg["auto"] == true;
         let allowed = ids(&cfg, auto);
         if allowed.is_empty() {
@@ -463,7 +588,7 @@ impl Service {
         {
             return;
         }
-        let cfg = i.cfg.clone();
+        let cfg = i.effective();
         let all = ids(&cfg, false);
         let shared = i.live.as_ref().map(|l| l.engine.clone());
         i.test_id += 1;
@@ -471,6 +596,10 @@ impl Service {
         i.test_status = json!({"started":now(),"total":all.len(),"done":0});
         let svc = self.clone();
         thread::spawn(move || {
+            let launch = svc.launch.lock().unwrap();
+            if svc.inner.lock().unwrap().test_id != id {
+                return;
+            }
             let own = shared.is_none();
             let engine = match shared.map(Ok).unwrap_or_else(|| {
                 Engine::start(&svc.binary, &cfg, true, &all, || {
@@ -498,6 +627,7 @@ impl Service {
                     i.test_engine = Some(engine.clone())
                 }
             }
+            drop(launch);
             let results = m.test_all();
             let mut i = svc.inner.lock().unwrap();
             if id != i.test_id {
@@ -529,7 +659,9 @@ impl Service {
             next["selectedId"] = json!(all.first())
         }
         if reload && !all.is_empty() {
-            Engine::validate(&self.binary, &next)?
+            let mut effective = next.clone();
+            self.inner.lock().unwrap().protection.apply(&mut effective);
+            Engine::validate(&self.binary, &effective)?
         }
         channel::atomic(&self.file, &next)?;
         let mut i = self.inner.lock().unwrap();
@@ -568,9 +700,34 @@ impl Service {
             .commands
             .try_lock()
             .map_err(|_| "Дождитесь завершения операции.")?;
-        let (mut cfg, wanted, active) = {
+        if cmd == "killSwitch" {
+            return self.set_protection(data.as_bool().ok_or("Неверное состояние Kill Switch.")?);
+        }
+        let (mut cfg, wanted, active, strict) = {
             let i = self.inner.lock().unwrap();
-            (i.cfg.clone(), i.wanted, i.state()["activeId"].clone())
+            if cmd != "stop" {
+                i.protection.check()?;
+            }
+            // A subscription is a website. Do not fetch it using the physical
+            // interface when strict mode has no confirmed live VPN.
+            let state = i.state();
+            if i.protection.enabled
+                && (cmd == "refresh"
+                    || cmd == "import"
+                        && text(&data)
+                            .trim()
+                            .get(..8)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("https://")))
+                && (state["phase"] != "online" || !state["activeId"].is_string())
+            {
+                return Err("Для загрузки подписки нужен активный VPN. Можно вставить список серверов вручную.".into());
+            }
+            (
+                i.cfg.clone(),
+                i.wanted,
+                state["activeId"].clone(),
+                i.protection.enabled,
+            )
         };
         let id = text(&data);
         let auto = cfg["auto"] == true;
@@ -625,16 +782,31 @@ impl Service {
                 {
                     return Err("Неверные параметры подключения.".into());
                 }
-                for key in ["mode", "auto", "defaultRoute"] {
-                    cfg[key] = data[key].clone()
-                }
-                for key in ["connection", "tunStack", "localDns"] {
-                    if let Some(value) = data.get(key) {
-                        cfg[key] = value.clone();
+                if strict {
+                    if !kill::compatible(&data)
+                        || data["defaultRoute"] != "vpn"
+                        || data["rules"] != cfg["rules"]
+                    {
+                        return Err(kill::CONFLICT.into());
                     }
+                    // Save only controls the user could actually change.
+                    // Do not write the temporary overrides over split routes.
+                    if !(cfg["connection"] == "proxy" && data["connection"] == "both") {
+                        cfg["connection"] = data["connection"].clone();
+                    }
+                } else {
+                    for key in ["mode", "defaultRoute", "connection", "localDns"] {
+                        if let Some(value) = data.get(key) {
+                            cfg[key] = value.clone();
+                        }
+                    }
+                    cfg["rules"] = sorted_rules(&data["rules"])?;
+                }
+                cfg["auto"] = data["auto"].clone();
+                if let Some(stack) = data.get("tunStack") {
+                    cfg["tunStack"] = stack.clone();
                 }
                 Connection::read(&cfg)?;
-                cfg["rules"] = sorted_rules(&data["rules"])?;
                 if cfg["auto"] == false && active.is_string() {
                     cfg["selectedId"] = active
                 }
@@ -689,6 +861,11 @@ impl Service {
         Ok(self.inner.lock().unwrap().state())
     }
     pub fn boot(self: &Arc<Self>) {
+        let guard = self.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(5));
+            guard.audit_protection();
+        });
         {
             let mut i = self.inner.lock().unwrap();
             if i.cfg["auto"] == true && !list(&i.cfg["groups"]).is_empty() {
@@ -751,7 +928,7 @@ impl Service {
         }
         let marker = i.live.as_ref().and_then(|l| {
             let s = l.monitor.snapshot();
-            if i.cfg["mode"] == "direct" || s["phase"] == "offline" {
+            if i.direct() || s["phase"] == "offline" {
                 None
             } else {
                 s["activeId"].as_str().map(String::from)
@@ -777,7 +954,7 @@ impl Service {
         if let Some(l) = &i.live {
             let monitor = l.monitor.clone();
             let engine = l.engine.clone();
-            if source.is_empty() && engine.take_incident() && i.cfg["mode"] != "direct" {
+            if source.is_empty() && engine.take_incident() && !i.direct() {
                 source = "dial"
             }
             drop(i);
@@ -792,7 +969,11 @@ impl Service {
         let (cfg, engine, serial, active) = {
             let i = self.inner.lock().unwrap();
             (
-                json!({"mode":i.cfg["mode"],"defaultRoute":i.cfg["defaultRoute"],"rules":i.cfg["rules"],"bridge":i.live.as_ref().is_some_and(|l| l.engine.uses_xray)}),
+                {
+                    let mut policy = json!({"mode":i.cfg["mode"],"defaultRoute":i.cfg["defaultRoute"],"rules":i.cfg["rules"],"bridge":i.live.as_ref().is_some_and(|l| l.engine.uses_xray)});
+                    i.protection.apply(&mut policy);
+                    policy
+                },
                 i.live.as_ref().map(|l| l.engine.clone()),
                 i.serial,
                 i.last.clone(),
@@ -819,6 +1000,91 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
+    #[test]
+    fn failed_first_activation_keeps_ui_usable_and_cannot_claim_protection() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("private")).unwrap();
+        let svc = Service::load(root.clone()).unwrap();
+        svc.restore_protection();
+        assert!(svc.command("killSwitch", json!("yes")).is_err());
+        assert!(svc.command("killSwitch", json!(true)).is_err());
+        let v = svc
+            .command(
+                "options",
+                json!({"mode":"mixed","auto":false,"defaultRoute":"vpn","rules":[]}),
+            )
+            .unwrap();
+        assert_eq!(v["killSwitch"], false);
+        assert_eq!(v["killReady"], false);
+        assert!(!svc.marker().exists());
+        channel::atomic(&svc.marker(), &json!(true)).unwrap();
+        svc.restore_protection();
+        let v = svc.command("state", V::Null).unwrap();
+        assert_eq!(v["killSwitch"], true);
+        assert_eq!(v["killReady"], false);
+        assert!(v["killError"].is_string());
+        assert!(svc
+            .command("import", json!("https://example.invalid/test"))
+            .is_err());
+        assert_eq!(svc.command("stop", V::Null).unwrap()["killSwitch"], true);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protection_suspends_routes_without_overwriting_them_or_allowing_rpc_bypasses() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("private")).unwrap();
+        let mut saved = empty();
+        saved["mode"] = json!("direct");
+        saved["defaultRoute"] = json!("direct");
+        saved["connection"] = json!("proxy");
+        saved["localDns"] = json!(true);
+        saved["rules"] = json!([{"kind":"folder","path":"C:/Apps","action":"direct"}]);
+        channel::atomic(&root.join("private/settings.json"), &saved).unwrap();
+        let svc = Service::load(root.clone()).unwrap();
+        svc.inner.lock().unwrap().protection = Protection {
+            enabled: true,
+            error: None,
+        };
+        let active = svc.command("stop", V::Null).unwrap();
+        assert_eq!(active["killReady"], true);
+        assert_eq!(active["connection"], "both");
+        assert_eq!(active["mode"], "vpn");
+        assert_eq!(active["localDns"], false);
+        assert!(svc
+            .command("import", json!("https://example.invalid/profile"))
+            .unwrap_err()
+            .contains("активный VPN"));
+        assert!(svc.command("options", saved.clone()).is_err());
+        for (k, v) in [
+            ("mode", json!("mixed")),
+            ("connection", json!("proxy")),
+            ("localDns", json!(true)),
+            ("defaultRoute", json!("direct")),
+            ("rules", json!([])),
+        ] {
+            let mut candidate = active.clone();
+            candidate[k] = v;
+            assert_eq!(
+                svc.command("options", candidate).unwrap_err(),
+                kill::CONFLICT
+            );
+        }
+        let mut valid = active.clone();
+        valid["killSwitch"] = json!(false);
+        valid["tunStack"] = json!("gvisor");
+        assert_eq!(svc.command("options", valid).unwrap()["killReady"], true);
+        let persisted: V = serde_json::from_slice(&fs::read(&svc.file).unwrap()).unwrap();
+        for k in ["rules", "mode", "localDns", "connection", "defaultRoute"] {
+            assert_eq!(persisted[k], saved[k]);
+        }
+        assert!(persisted.get("killSwitch").is_none());
+        svc.shutdown();
+        assert_eq!(svc.command("state", V::Null).unwrap()["killReady"], true);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn desktop_receives_automatic_events_over_local_ipc() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());

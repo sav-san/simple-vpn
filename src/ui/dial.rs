@@ -139,8 +139,9 @@ impl Ui {
         background(&p, r, t);
         let compact = r.height() <= 570.;
         let top = r.top() + if compact { 16. } else { 22. };
-        let width = (r.width() * 0.72).min(264.);
+        let width = (r.width() - 202.).min(264.);
         let picker = bounds(r.right() - 22. - width, top, width, 36.);
+        self.protection_badge(ui, bounds(r.left() + 16., top, 150., 36.), state, t);
         let disconnected = s(&state["disconnected"]);
         if let Some(options) = forms::connection_menu(ui, picker, state, t) {
             if !self.pending && disconnected.is_empty() {
@@ -187,8 +188,11 @@ impl Ui {
             (r.height() * 0.07).clamp(34., 80.)
         };
         let center = pos2(r.center().x, picker.bottom() + gap + size);
+        let protection = Protection::read(state);
         let power = click(ui, Rect::from_center_size(center, Vec2::splat(2. * size)))
-            .on_hover_text(if wanted {
+            .on_hover_text(if wanted && protection == Protection::Active {
+                "Отключить VPN и заблокировать доступ в интернет"
+            } else if wanted {
                 "Отключить"
             } else {
                 "Подключить"
@@ -374,14 +378,19 @@ impl Ui {
                 t.gray(218, 255)
             },
         );
+        let protection_alert = protection == Protection::Alert;
         let note = if !disconnected.is_empty() {
             disconnected
+        } else if protection_alert {
+            Protection::Alert.description()
         } else if !proxy_error.is_empty() {
             proxy_error
         } else if offline {
             s(&state["reason"])
         } else if direct {
             "Трафик приложений идёт напрямую"
+        } else if !wanted && protection == Protection::Active {
+            "Интернет заблокирован до подключения VPN"
         } else {
             ""
         };
@@ -397,7 +406,7 @@ impl Ui {
         };
         let flagpos = pos2(center.x, r.bottom() - if compact { 54. } else { 83. });
         if !note.is_empty() {
-            let note_color = if proxy_error.is_empty() {
+            let note_color = if proxy_error.is_empty() && !protection_alert {
                 t.muted
             } else {
                 t.danger

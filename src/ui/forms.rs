@@ -78,18 +78,18 @@ fn check_row(
     name: &str,
     description: &str,
     on: bool,
-    enabled: bool,
+    disabled: Option<&str>,
     t: Theme,
 ) -> bool {
     let r = band(ui, 46.);
-    let b = if enabled {
-        click(ui, r)
-    } else {
+    let b = if let Some(reason) = disabled {
         ui.interact(r, ui.id().with(name), Sense::hover())
-            .on_hover_text("Сначала включите другой способ подключения")
+            .on_hover_text(reason)
+    } else {
+        click(ui, r)
     };
     let p = ui.painter();
-    if b.hovered() && enabled {
+    if b.hovered() && disabled.is_none() {
         p.rect_filled(r, 6, t.selected);
     }
     let c = r.right_center() - vec2(19., 0.);
@@ -103,7 +103,13 @@ fn check_row(
     } else {
         outline(p, check, 4, t.muted);
     }
-    left(p, r.left_center() + vec2(10., -9.), name, 13.5, t.text);
+    left(
+        p,
+        r.left_center() + vec2(10., -9.),
+        name,
+        13.5,
+        if disabled.is_some() { t.muted } else { t.text },
+    );
     left(
         p,
         r.left_center() + vec2(10., 9.),
@@ -111,12 +117,14 @@ fn check_row(
         11.,
         t.muted,
     );
-    b.clicked()
+    disabled.is_none() && b.clicked()
 }
 
 // Keep the menu open across updates so the user can enable both adapters
 // and then turn either off, without introducing an invalid all-off state.
 pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -> Option<V> {
+    let strict = state["killSwitch"] == true;
+    let need_other = "Сначала включите другой способ подключения";
     let (title, proxy, tun) = match s(&state["connection"]) {
         "both" => ("Смешанный", true, true),
         "proxy" => ("Прокси", true, false),
@@ -127,14 +135,37 @@ pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -
     popup_below_widget(ui, key, &b, PopupCloseBehavior::CloseOnClickOutside, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         ui.set_width(r.width() - 14.);
-        if check_row(ui, "Прокси", "Системный прокси Windows", proxy, tun, t) {
+        if check_row(
+            ui,
+            "Прокси",
+            "Системный прокси Windows",
+            proxy,
+            (!tun).then_some(need_other),
+            t,
+        ) {
             next = Some(settings(
                 state,
                 "connection",
                 json!(if proxy { "tun" } else { "both" }),
             ));
         }
-        if check_row(ui, "TUN", "Sing-box", tun, proxy, t) {
+        let tun_lock = if strict {
+            Some("Kill Switch требует включённого TUN")
+        } else {
+            (!proxy).then_some(need_other)
+        };
+        if check_row(
+            ui,
+            "TUN",
+            if strict {
+                "Обязателен для Kill Switch"
+            } else {
+                "Sing-box"
+            },
+            tun,
+            tun_lock,
+            t,
+        ) {
             next = Some(settings(
                 state,
                 "connection",
@@ -193,10 +224,14 @@ pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -
         let local = state["localDns"] == true;
         if check_row(
             ui,
-            "Использовать локальный DNS",
-            "Запросы вне VPN",
+            "Локальный DNS",
+            if strict {
+                "Отключён в режиме Kill Switch"
+            } else {
+                "Запросы вне VPN"
+            },
             local,
-            true,
+            strict.then_some("Kill Switch запрещает локальный DNS"),
             t,
         ) {
             next = Some(settings(state, "localDns", json!(!local)));
@@ -271,13 +306,17 @@ fn toggle(ui: &mut egui::Ui, name: &str, on: bool, t: Theme) -> bool {
     );
     let switch = Rect::from_center_size(r.right_center() - vec2(33., 0.), vec2(38., 22.));
     let b = click(ui, switch.expand(6.));
-    let p = ui.painter();
+    draw_switch(ui.painter(), switch, on, b.hovered(), t.accent, t);
+    b.clicked()
+}
+
+fn draw_switch(p: &Painter, switch: Rect, on: bool, hover: bool, accent: Color32, t: Theme) {
     p.rect_filled(
         switch,
         11,
         if on {
-            t.accent
-        } else if b.hovered() {
+            accent
+        } else if hover {
             t.edge
         } else {
             t.selected
@@ -288,7 +327,6 @@ fn toggle(ui: &mut egui::Ui, name: &str, on: bool, t: Theme) -> bool {
         8.,
         if on { t.contrast } else { t.muted },
     );
-    b.clicked()
 }
 fn subhead(ui: &mut egui::Ui, text: &str, t: Theme) {
     ui.add_space(9.);
@@ -387,6 +425,112 @@ fn full(ui: &mut egui::Ui, label: &str, glyph: &str, kind: &str, t: Theme) -> bo
 }
 
 impl Ui {
+    fn protection_control(&mut self, ui: &mut egui::Ui, state: &V, t: Theme) {
+        let status = Protection::read(state);
+        let requested = state["killSwitch"] == true;
+        let row = block(ui, 58., t);
+        let enabled = !self.pending && status != Protection::Unknown;
+        let response = if enabled {
+            click(ui, row)
+        } else {
+            ui.interact(row, ui.id().with("protection-disabled"), Sense::hover())
+        };
+        let p = ui.painter();
+        if response.hovered() && enabled {
+            outline(p, row, 8, t.edge);
+        }
+        let color = status.color(t);
+        icon(
+            p,
+            status.glyph(),
+            row.left_center() + vec2(23., 0.),
+            22.,
+            color,
+        );
+        left(
+            p,
+            row.left_center() + vec2(45., -10.),
+            "Kill Switch",
+            15.,
+            t.text,
+        );
+        let desc = match status {
+            Protection::Unknown => "Нет связи со службой",
+            Protection::Active => "Без VPN интернет заблокирован",
+            Protection::Off => "Блокировать интернет без VPN",
+            Protection::Alert => "Защита не подтверждена",
+        };
+        limited(
+            p,
+            bounds(
+                row.left() + 45.,
+                row.center().y + 1.,
+                row.width() - 104.,
+                20.,
+            ),
+            desc,
+            12.,
+            color,
+        );
+        if status != Protection::Unknown {
+            let switch = Rect::from_center_size(row.right_center() - vec2(33., 0.), vec2(38., 22.));
+            draw_switch(p, switch, requested, response.hovered(), color, t);
+        }
+        if enabled && response.clicked() {
+            self.open(if requested { "killOff" } else { "killOn" });
+        }
+        if status == Protection::Alert && !s(&state["killError"]).is_empty() {
+            paragraph(ui, s(&state["killError"]), t.danger);
+        }
+    }
+
+    fn confirm_protection(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &V,
+        enable: bool,
+        t: Theme,
+        send: &mut SendAction<'_>,
+    ) -> bool {
+        if !self.pending
+            && (Protection::read(state) == Protection::Unknown || state["killSwitch"] != !enable)
+        {
+            paragraph(
+                ui,
+                "Состояние службы изменилось. Проверьте настройки перед повторной попыткой.",
+                t.danger,
+            );
+            return full(ui, "Закрыть", "", "", t);
+        }
+        if enable {
+            paragraph(ui,"Без VPN интернет будет заблокирован на всём компьютере. Это может прервать удалённый доступ. Блокировка сохранится при отключении VPN, закрытии приложения и после перезагрузки.",t.text);
+            paragraph(ui,"Включится TUN. Трафик всех приложений пойдёт через VPN. Исключения сохранятся, но перестанут действовать. Локальный DNS отключится.",t.muted);
+            paragraph(
+                ui,
+                "Дождитесь подтверждения от службы. Сайты могут помнить IP, который уже получили.",
+                t.muted,
+            );
+        } else {
+            paragraph(ui,"После отключения защиты приложения смогут выходить в интернет напрямую при обрыве связи или выключении VPN. Сайты смогут увидеть ваш настоящий IP.",t.danger);
+            paragraph(
+                ui,
+                "Изменение коснётся всех пользователей компьютера.",
+                t.muted,
+            );
+        }
+        let (cancel, yes) = if enable {
+            pair(ui, "Включить", "primary", t)
+        } else {
+            pair(ui, "Выключить", "delete", t)
+        };
+        if yes {
+            self.pending = true;
+            self.message = "Применяем настройки защиты…".into();
+            send("killSwitch", json!(enable));
+        }
+        cancel
+    }
+
     pub(super) fn settings_page(
         &mut self,
         ui: &mut egui::Ui,
@@ -396,6 +540,7 @@ impl Ui {
     ) {
         match self.page {
             "settings" => {
+                self.protection_control(ui, state, t);
                 if toggle(ui, "Светлая тема", self.light, t) {
                     self.light = !self.light;
                     if let Some(path) = theme_path() {
@@ -413,6 +558,29 @@ impl Ui {
                     ui.ctx().request_repaint();
                 }
                 subhead(ui, "Маршрутизация приложений", t);
+                if state["killSwitch"] == true {
+                    let r = block(ui, 50., t);
+                    left(
+                        ui.painter(),
+                        r.left_center() + vec2(13., 0.),
+                        "Режим",
+                        14.,
+                        t.text,
+                    );
+                    label(
+                        ui.painter(),
+                        r.right_center() - vec2(14., 0.),
+                        Align2::RIGHT_CENTER,
+                        "Всё через VPN",
+                        14.,
+                        t.text,
+                    );
+                    paragraph(ui,"Kill Switch приостанавливает все исключения. Ваши правила для файлов и папок сохранены.",t.muted);
+                    subhead(ui, "Способ подключения", t);
+                    paragraph(ui,"TUN обязателен. Локальный DNS отключён. В меню справа можно дополнительно включить системный прокси Windows и выбрать стек TUN.",t.muted);
+                    paragraph(ui,"Чтобы вернуть прямой доступ в интернет без VPN, выключите Kill Switch вверху этой страницы.",t.muted);
+                    return;
+                }
                 let policy = block(ui, 50., t);
                 left(
                     ui.painter(),
@@ -607,7 +775,7 @@ impl Ui {
                 subhead(ui, "Подключение", t);
                 paragraph(ui,"Добавьте профиль через «+». Выберите сервер и нажмите кнопку питания. Включите автоматизацию для запуска вместе с ПК.",t.muted);
                 subhead(ui, "Важные ограничения", t);
-                paragraph(ui,"TUN меняет маршруты для всех пользователей компьютера. Системный прокси действует в текущей учётной записи Windows. Во время перезапуска или аварийного завершения ядра трафик может идти напрямую. Постоянной блокировки сети нет.",t.muted);
+                paragraph(ui,"TUN меняет маршруты для всех пользователей компьютера. Системный прокси действует в текущей учётной записи Windows. Без Kill Switch при обрыве VPN трафик может идти напрямую. Защиту можно включить в настройках.",t.muted);
                 paragraph(ui,"Проверки задержки выполняются через серверы с помощью HTTPS-запросов к www.gstatic.com. При включённом локальном DNS запросы идут вне VPN.",t.muted);
                 paragraph(
                     ui,
@@ -638,6 +806,8 @@ impl Ui {
             "add" => "Добавить сервер",
             "delete" => "Удалить группу?",
             "auto" => "Полная автоматизация",
+            "killOn" => "Включить Kill Switch?",
+            "killOff" => "Выключить Kill Switch?",
             "menu" => "Серверы",
             "processes" => "Запущенные приложения",
             "folder" => "Добавить папку",
@@ -662,6 +832,9 @@ impl Ui {
             if glyph_button(ui,Rect::from_center_size(heading.right_center()-vec2(14.,0.),Vec2::splat(28.)),"close","Закрыть",t){close=true}
             ui.add_space(15.);
             match key{
+                "killOn"|"killOff"=>{
+                    close|=self.confirm_protection(ui,state,key=="killOn",t,send);
+                }
                 "group"|"summary"=>{
                     if key=="group"{paragraph(ui,&format!("Серверов в группе · {count}"),t.muted);}
                     if ms(&group["extracted"])>0{paragraph(ui,"Из JSON взяты только серверы VLESS. Для DNS и маршрутов используются настройки SimpleVPN.",t.muted);}

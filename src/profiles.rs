@@ -768,7 +768,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
 
 // Only permit global unicast addresses, excluding reserved, testing and
 // documentation ranges. In particular reject IPv4-mapped IPv6 literals.
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => !matches!(
             ip.octets(),

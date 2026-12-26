@@ -10,7 +10,9 @@ mod charts;
 mod dial;
 mod forms;
 mod icons;
+mod protection;
 use icons::icon;
+use protection::Protection;
 type SendAction<'a> = dyn FnMut(&str, V) + 'a;
 
 fn s(v: &V) -> &str {
@@ -54,6 +56,16 @@ fn settings(v: &V, key: &str, value: V) -> V {
         "tunStack": v["tunStack"].as_str().unwrap_or("auto"), "localDns": v["localDns"] == true
     });
     options[key] = value;
+    // Neither ordinary settings nor automation can turn off strict routing.
+    // Only the explicit, confirmed killSwitch command may change protection.
+    if v["killSwitch"] == true {
+        options["mode"] = json!("vpn");
+        options["localDns"] = json!(false);
+        if options["connection"] != "both" {
+            options["connection"] = json!("tun");
+        }
+        options["rules"] = v["rules"].clone();
+    }
     options
 }
 fn bounds(x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -201,6 +213,7 @@ pub struct Ui {
     message: String,
     toast: Option<(Instant, String)>,
     pending: bool,
+    focus_protection: bool,
     autofocus: bool,
     range: usize,
     vpn_rate: bool,
@@ -238,6 +251,13 @@ impl Ui {
             "import-url" if self.dialog.is_empty() => {
                 self.open("add");
                 self.editor = s(&data).to_owned();
+            }
+            "killSwitch" => {
+                self.pending = false;
+                self.open("");
+                // The live badge supersedes any stale toast if the service
+                // stops reporting a confirmed state after the change.
+                self.toast = None;
             }
             "import" | "refresh" | "delete" | "options" => {
                 self.pending = false;
@@ -340,17 +360,20 @@ impl Ui {
                 if self.page == "servers" {
                     self.servers(&mut main, state, t, send);
                 } else {
-                    ScrollArea::vertical()
+                    let mut area = ScrollArea::vertical()
                         .id_salt(self.page)
-                        .auto_shrink([false, false])
-                        .show(&mut main, |u| {
-                            u.set_width((r.width() - 6.).max(200.));
-                            if self.analytics_open() {
-                                self.analytics(u, analytics, t)
-                            } else {
-                                self.settings_page(u, state, t, send)
-                            }
-                        });
+                        .auto_shrink([false, false]);
+                    if std::mem::take(&mut self.focus_protection) {
+                        area = area.vertical_scroll_offset(0.);
+                    }
+                    area.show(&mut main, |u| {
+                        u.set_width((r.width() - 6.).max(200.));
+                        if self.analytics_open() {
+                            self.analytics(u, analytics, t)
+                        } else {
+                            self.settings_page(u, state, t, send)
+                        }
+                    });
                 }
                 self.navigation(ui, h, t);
                 if let Some((when, msg)) = &self.toast {

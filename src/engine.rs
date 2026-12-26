@@ -3,7 +3,7 @@ mod bridge;
 mod selection;
 #[cfg(all(test, not(windows)))]
 mod switch_test;
-use crate::config;
+use crate::{config, kill::Lease};
 use rand::{rngs::OsRng, RngCore};
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
@@ -146,6 +146,8 @@ impl Diagnostics {
 }
 
 struct Running {
+    // Drop the BFE session (all temporary permits) before the adapter.
+    lease: Option<Lease>,
     xray: Option<Process>,
     sing: Process,
 }
@@ -218,6 +220,11 @@ impl Engine {
         if cancelled() {
             return Err(START_ERR.into());
         }
+        let lease = if cfg["killSwitch"] == true {
+            Some(Lease::start(binary, &mut config, &cancelled)?)
+        } else {
+            None
+        };
         let xray = bridge::Bridge::prepare(&mut config)?
             .map(|bridge| bridge.start(binary, &cancelled))
             .transpose()?;
@@ -240,6 +247,7 @@ impl Engine {
             uses_xray: xray.is_some(),
             selection: Mutex::new(()),
             process: Mutex::new(Some(Running {
+                lease: None,
                 xray,
                 sing: process,
             })),
@@ -265,6 +273,21 @@ impl Engine {
                         .is_ok()
                     })
                 {
+                    if let Some(lease) = lease {
+                        if !probe_only {
+                            lease.tunnel(&cancelled)?;
+                        }
+                        if cancelled() || !engine.alive() {
+                            return Err(START_ERR.into());
+                        }
+                        engine
+                            .process
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .ok_or(START_ERR)?
+                            .lease = Some(lease);
+                    }
                     return Ok(engine);
                 }
             }

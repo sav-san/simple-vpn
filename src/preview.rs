@@ -95,6 +95,7 @@ struct Preview {
     time: f64,
     actions: Vec<String>,
     options: Vec<Value>,
+    protection_requests: Vec<Value>,
 }
 
 impl Preview {
@@ -111,6 +112,8 @@ impl Preview {
             self.ui.render(ctx, state, data, &mut |cmd, data| {
                 if cmd == "options" {
                     self.options.push(data);
+                } else if cmd == "killSwitch" {
+                    self.protection_requests.push(data);
                 }
                 self.actions.push(cmd.to_string())
             });
@@ -244,7 +247,7 @@ fn fixture(now: u64) -> Value {
             "usage":{"upload":0,"download":340u64*1073741824,"total":750u64*1073741824,"expire":now/1000+2419200}}],
         "phase":"online","activeId":"s0","selectedId":"s0","started":now-1092000,"wanted":true,
         "mode":"mixed","defaultRoute":"vpn","auto":true,"pings":pings,
-        "connection":"tun","tunStack":"auto","localDns":false,
+        "connection":"tun","tunStack":"auto","localDns":false,"killSwitch":false,"killReady":false,
         "rules":[{"kind":"folder","path":r"C:\Users\Alex\AppData\Local\Chat","action":"direct"}],
         "logs":[],"check":{"kind":"health","started":now-3800,"finished":now-3500,"nextAt":now+296500}
     })
@@ -297,7 +300,7 @@ fn preview() {
     app.click(&state, &data, pos2(777., 231.));
     assert_eq!(app.actions.last().unwrap(), "connect");
     app.click(&state, &data, pos2(32., 189.));
-    app.click(&state, &data, pos2(298., 327.));
+    app.click(&state, &data, pos2(298., 393.));
     assert_eq!(app.actions.last().unwrap(), "processes");
     app.ui.receive(
         "processes",
@@ -332,8 +335,8 @@ fn preview() {
     app.frame(&state, &data, vec![], None);
     app.frame(&state, &data, vec![], None);
     app.click(&state, &data, pos2(32., 189.));
-    app.click(&state, &data, pos2(402., 216.));
-    app.change_option(&mut state, &data, pos2(404., 282.), "mode", json!("vpn"));
+    app.click(&state, &data, pos2(402., 282.));
+    app.change_option(&mut state, &data, pos2(404., 348.), "mode", json!("vpn"));
     app.click(&state, &data, pos2(32., 144.));
     app.click(&state, &data, pos2(830., 70.));
     app.click(&state, &data, pos2(830., 164.));
@@ -385,4 +388,65 @@ fn preview() {
     state["phase"] = json!("online");
     state["activeId"] = json!("s0");
     app.frame(&state, &data, vec![], Some("-ProxyError"));
+}
+
+fn exercise_protection(render: bool) {
+    let modal_button = |app: &Preview, key: &str, confirm: bool| {
+        let rect = app
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::new(("modal", key))))
+            .expect("confirmation dialog");
+        rect.right_bottom() - vec2(if confirm { 78. } else { 190. }, 40.)
+    };
+    let mut app = Preview::default();
+    let mut state = fixture(crate::now());
+    let data = Value::Null;
+    let switch = pos2(472., 122.);
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(617., 70.)); // badge opens settings
+    app.click(&state, &data, switch);
+    app.frame(&state, &data, vec![], render.then_some("-KillConfirm"));
+    assert!(app.actions.is_empty());
+    let cancel = modal_button(&app, "killOn", false);
+    app.click(&state, &data, cancel);
+    assert!(app.actions.is_empty());
+    app.click(&state, &data, switch);
+    let ok = modal_button(&app, "killOn", true);
+    app.click(&state, &data, ok);
+    assert_eq!(app.protection_requests, vec![json!(true)]);
+    state["killSwitch"] = json!(true);
+    state["killReady"] = json!(true);
+    state["mode"] = json!("vpn");
+    state["connection"] = json!("both");
+    app.ui.receive("killSwitch", state.clone());
+    app.frame(&state, &data, vec![], None);
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(830., 70.));
+    app.click(&state, &data, pos2(830., 164.)); // cannot disable TUN
+    app.click(&state, &data, pos2(830., 378.)); // cannot use local DNS
+    assert!(app.options.is_empty());
+    app.frame(&state, &data, vec![], render.then_some("-KillModes"));
+    app.click(&state, &data, pos2(830., 70.));
+    state["phase"] = json!("stopped");
+    state["wanted"] = json!(false);
+    state["activeId"] = Value::Null;
+    state["started"] = json!(0);
+    state["check"] = Value::Null;
+    app.frame(&state, &data, vec![], render.then_some("-KillBlocked"));
+    app.click(&state, &data, switch);
+    assert_eq!(app.protection_requests.len(), 1);
+    let ok = modal_button(&app, "killOff", true);
+    app.click(&state, &data, ok);
+    assert_eq!(app.protection_requests, vec![json!(true), json!(false)]);
+}
+
+#[test]
+fn kill_switch_requires_deliberate_confirmation_and_locks_conflicts() {
+    exercise_protection(false);
+}
+
+#[test]
+#[ignore = "software rasterization of the Kill Switch UI"]
+fn protection_preview() {
+    exercise_protection(true);
 }

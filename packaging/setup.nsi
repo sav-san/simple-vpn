@@ -3,7 +3,8 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.2.4"
+!define VERSION "0.2.5"
+!define RECOVERY_SHORTCUT "${APP} — Снять блокировку сети.lnk"
 ; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
 Var PreviousExe
@@ -18,12 +19,12 @@ AllowSkipFiles off
 InstallDir "$PROGRAMFILES64\${APP}"
 !define MUI_ICON "..\app.ico"
 !define MUI_UNICON "..\app.ico"
-!define MUI_WELCOMEPAGE_TEXT "Перед обновлением закройте приложение через меню значка в трее. Подписки и правила сохранятся. При замене сетевой службы VPN прервётся, трафик может идти напрямую.$\r$\n$\r$\nСлужба SimpleVPN работает с правами SYSTEM и запускается при загрузке Windows. Маршруты действуют для всего ПК. Управление доступно учётной записи, подтвердившей установку.$\r$\n$\r$\nТестовая версия для личного ПК."
+!define MUI_WELCOMEPAGE_TEXT "Перед обновлением закройте приложение через меню значка в трее. Подписки и правила сохранятся. VPN прервётся. Включённый Kill Switch останется активен. Без него трафик может идти напрямую.$\r$\n$\r$\nСлужба SimpleVPN работает с правами SYSTEM и запускается при загрузке Windows. Маршруты действуют для всего ПК. Управление доступно учётной записи, подтвердившей установку.$\r$\n$\r$\nТестовая версия для личного ПК."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "Откройте ${APP} через меню «Пуск». Если список пуст, добавьте серверы кнопкой «+». Для ручного подключения нажмите кнопку питания. Автоматический режим можно включить рядом с кнопкой проверки пинга."
+!define MUI_FINISHPAGE_TEXT "Откройте ${APP} через меню «Пуск». Если список пуст, добавьте серверы кнопкой «+». Для ручного подключения нажмите кнопку питания. Строгую защиту от утечек IP включайте в настройках. При включённом Kill Switch без VPN не будет доступа в интернет на всём ПК.$\r$\n$\r$\nДля аварийного отключения защиты выберите в меню «Пуск» пункт «${APP} — Снять блокировку сети»."
 !insertmacro MUI_PAGE_FINISH
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "${APP} будет отключён. Удалятся приложение, служба и все сохранённые подписки и правила."
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "VPN отключится, Kill Switch будет снят. Трафик сможет идти напрямую. Приложение, служба, подписки и правила будут удалены."
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Russian"
@@ -59,6 +60,7 @@ Function .onInit
   ${OrIf} $PriorVersion == "0.2.1"
   ${OrIf} $PriorVersion == "0.2.2"
   ${OrIf} $PriorVersion == "0.2.3"
+  ${OrIf} $PriorVersion == "0.2.4"
   ${OrIf} $PriorVersion == "${VERSION}"
     ; Native upgrades and repairs both replace the existing Windows service.
     StrCpy $NativeUpgrade "yes"
@@ -252,6 +254,7 @@ Section
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\${APP}.exe"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${APP}.exe"
+  CreateShortcut "$SMPROGRAMS\${RECOVERY_SHORTCUT}" "$INSTDIR\${APP}.exe" "--recover-network"
   CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${APP}.exe"
   !insertmacro RegisterScheme simplevpn
   !insertmacro RegisterScheme vpntester
@@ -332,6 +335,16 @@ Section "Uninstall"
     MessageBox MB_ICONSTOP "Не удалось остановить службу SimpleVPNNetwork."
     Abort
   ${EndIf}
+  ; Never release persistent filters during upgrades, rollback or service stop.
+  ; The uninstaller must retain the recovery executable and its shortcut until
+  ; the elevated, idempotent cleanup has succeeded.
+  retryUnlock:
+    !insertmacro Run "SimpleVPN.exe" "--unlock-network"
+    ${If} $0 != 0
+      MessageBox MB_RETRYCANCEL|MB_ICONSTOP "Не удалось снять блокировку сети. Служба остановлена. Файлы и настройки сохранены. В меню «Пуск» выберите «${APP} — Снять блокировку сети», подтвердите действие от имени администратора и повторите удаление. Чтобы продолжить пользоваться VPN, установите ${APP} поверх текущей версии." /SD IDCANCEL IDRETRY retryUnlock
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
   DeleteRegKey HKLM "${UNKEY}"
   ; Leave a user-customized startup command (or another installation) alone.
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
@@ -345,6 +358,7 @@ Section "Uninstall"
   !insertmacro RemoveScheme simplevpn
   !insertmacro RemoveScheme vpntester
   Delete "$SMPROGRAMS\${APP}.lnk"
+  Delete "$SMPROGRAMS\${RECOVERY_SHORTCUT}"
   Delete "$DESKTOP\${APP}.lnk"
   SetOutPath "$TEMP"
   RMDir /r "$INSTDIR"

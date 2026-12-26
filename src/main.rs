@@ -11,6 +11,7 @@ mod desktop;
 mod eligibility;
 mod engine;
 mod flags;
+mod kill;
 mod monitor;
 mod notices;
 #[cfg(windows)]

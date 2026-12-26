@@ -1,6 +1,6 @@
 [package]
 name = "simplevpn"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 rust-version = "1.91"
 license = "GPL-3.0-only"
@@ -26,7 +26,7 @@ rqrr={version="0.10",default-features=false,features=["img"]}
 [target.'cfg(windows)'.dependencies]
 windows-service="0.8"
 raw-window-handle="0.6"
-windows-sys={version="0.59",features=["Win32_Foundation","Win32_System_Registry","Win32_UI_Shell","Win32_UI_HiDpi","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_System_JobObjects","Win32_Security","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock","Win32_Networking_WinInet","Win32_Security_Cryptography","Win32_Security_Authorization","Win32_UI_WindowsAndMessaging","Win32_System_Memory","Win32_System_Services"]}
+windows-sys={version="0.59",features=["Win32_Foundation","Win32_System_Registry","Win32_UI_Shell","Win32_UI_HiDpi","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_System_JobObjects","Win32_Security","Win32_System_Threading","Win32_System_Diagnostics_ToolHelp","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_NetworkManagement_WindowsFilteringPlatform","Win32_System_Rpc","Win32_Networking_WinSock","Win32_Networking_WinInet","Win32_Security_Cryptography","Win32_Security_Authorization","Win32_UI_WindowsAndMessaging","Win32_System_Memory","Win32_System_Services"]}
 tray-icon={version="0.21",default-features=false}
 rfd={version="0.15",default-features=false}
 arboard={version="3",default-features=false}

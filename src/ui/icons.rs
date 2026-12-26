@@ -3,6 +3,9 @@ use super::*;
 #[rustfmt::skip]
 fn paths(name:&str)->&'static [&'static [[f32;2]]] {
 match name {
+"shield"|"shield-check"|"shield-alert"=>&[
+ &[[12.,2.],[20.,5.5],[20.,11.],[19.5,14.],[18.2,16.9],[16.,19.3],[12.,22.],[8.,19.3],[5.8,16.9],[4.5,14.],[4.,11.],[4.,5.5],[12.,2.]],
+],
 "min"=>&[
  &[[4.00,12.00],[20.00,12.00]],
 ],
@@ -134,7 +137,12 @@ pub(super) fn icon(p: &Painter, name: &str, c: Pos2, size: f32, color: Color32) 
         ((if size > 24. { 1.7 } else { 1.85 }) * scale).max(1.0),
         color,
     );
-    for path in paths(name) {
+    let mark: &[&[[f32; 2]]] = match name {
+        "shield-check" => &[&[[8., 11.5], [10.8, 14.3], [16.4, 8.7]]],
+        "shield-alert" => &[&[[12., 7.], [12., 12.]], &[[12., 15.], [12., 15.]]],
+        _ => &[],
+    };
+    for path in paths(name).iter().chain(mark) {
         let pts = path
             .iter()
             .map(|&[x, y]| c + (vec2(x, y) - offset) * scale)

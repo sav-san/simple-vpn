@@ -39,7 +39,7 @@ cargo build --release --locked --target "$target" --target-dir target
 cp "target/$target/release/SimpleVPN.exe" "$out/"
 python3 packaging/notices.py > "$out/ThirdParty.txt"
 makensis -WX -V3 "-DBUILD=$out" packaging/setup.nsi
-cp README.md "$out/"
+cp README.md packaging/WebRTC.html "$out/"
 cd "$out"
 sha256sum SimpleVPN-*-Setup.exe > SHA256SUMS.txt
 python3 - <<'PY'
@@ -47,7 +47,7 @@ from pathlib import Path
 from zipfile import ZipFile
 setup, = Path(".").glob("SimpleVPN-*-x64-Setup.exe")
 with ZipFile(setup.name.replace("-Setup.exe", ".zip"), "w") as archive:
-    for source in (setup, "README.md", "SHA256SUMS.txt"):
+    for source in (setup, "README.md", "WebRTC.html", "SHA256SUMS.txt"):
         archive.write(source)
 PY
 for file in SimpleVPN-*-x64.zip; do

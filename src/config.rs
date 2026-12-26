@@ -188,6 +188,10 @@ pub(crate) fn build(
     port: u16,
     secret: &str,
 ) -> Result<V, String> {
+    let locked = cfg["killSwitch"] == true;
+    if locked && !crate::kill::compatible(cfg) {
+        return Err(crate::kill::CONFLICT.into());
+    }
     let capture = Connection::read(cfg)?;
     let mode = cfg["mode"].as_str().unwrap_or("mixed");
     let fallback = cfg["defaultRoute"].as_str().unwrap_or("vpn");
@@ -247,7 +251,9 @@ pub(crate) fn build(
             dns["final"] = json!("protected");
         }
         if capture.tun() {
-            let mut tun = json!({"type":"tun","tag":"adapter","interface_name":"SimpleVPN","address":["172.29.254.1/30","fdac:76cb:a235::1/126"],"mtu":1400,"auto_route":true,"strict_route":true});
+            // In strict mode our own WFP policy replaces sing-tun's blanket
+            // high-priority permit for the sing-box executable.
+            let mut tun = json!({"type":"tun","tag":"adapter","interface_name":"SimpleVPN","address":["172.29.254.1/30","fdac:76cb:a235::1/126"],"mtu":1400,"auto_route":true,"strict_route":!locked});
             if capture.stack != "auto" {
                 tun["stack"] = json!(capture.stack);
             }
