@@ -10,3 +10,4 @@ SimpleVPN-0.2.5-x64.zip filter=lfs diff=lfs merge=lfs -text
 SimpleVPN-0.2.6-x64.zip filter=lfs diff=lfs merge=lfs -text
 SimpleVPN-0.2.7-x64.zip filter=lfs diff=lfs merge=lfs -text
 SimpleVPN-0.2.8-x64.zip filter=lfs diff=lfs merge=lfs -text
+SimpleVPN-0.2.9-x64.zip filter=lfs diff=lfs merge=lfs -text
