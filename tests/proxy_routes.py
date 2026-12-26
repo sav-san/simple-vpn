@@ -15,6 +15,7 @@ LOCAL = "127.0.0.1"
 USER = "12345678-9abc-4def-8123-456789abcdef"
 HOST = "portal.example"
 ALIAS = "alternate.example"
+ADAPTER_IP = "192.0.2.1"
 
 
 def header(sock):
@@ -41,14 +42,14 @@ class Peer(socketserver.BaseRequestHandler):
                          b" " + target + b"\r\nContent-Length: 0\r\n\r\n")
 
 
-def tls_contexts(directory):
+def tls_contexts(directory, names):
     cert = directory / "cert.pem"
     key = directory / "key.pem"
     subprocess.run([
         "openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
         "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
         "-keyout", key, "-out", cert, "-subj", "/CN=localhost",
-        "-addext", f"subjectAltName=DNS:{HOST},DNS:{ALIAS}",
+        "-addext", "subjectAltName=" + ",".join("DNS:" + n for n in sorted(names)),
     ], check=True, stderr=subprocess.PIPE)
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(cert, key)
@@ -63,7 +64,7 @@ def simulate_browser(node):
     if isinstance(node, dict):
         if "process_path_regex" in node:
             del node["process_path_regex"]
-            node["inbound"] = ["browser-proxy"]
+            node["inbound"] = ["browser-proxy", "adapter"]
         for value in node.values():
             simulate_browser(value)
     elif isinstance(node, list):
@@ -72,19 +73,32 @@ def simulate_browser(node):
 
 
 @contextmanager
-def local_core(config, peers, waiting):
+def local_core(config, peers, waiting, simulate_tun=False):
     # Keep the actual HTTP inbound. TUN requires Windows or elevated privileges.
     [proxy] = [v for v in config["inbounds"] if v["type"] != "tun"]
     assert proxy["type"] == "http" and proxy["tag"] == "browser-proxy"
     assert proxy["listen"] == LOCAL and not proxy.get("set_system_proxy")
     assert 0 < proxy["listen_port"] <= 65535
+    if simulate_tun:
+        assert any(v["type"] == "tun" and v["tag"] == "adapter" for v in config["inbounds"])
     config["inbounds"] = [proxy]
     # Allocate fresh, independent listener ports for each run.
-    with socket.socket() as reserve, socket.socket() as remote:
+    adapter_port = None
+    with socket.socket() as reserve, socket.socket() as remote, socket.socket() as adapter:
         reserve.bind((LOCAL, 0))
         proxy["listen_port"] = port = reserve.getsockname()[1]
         remote.bind((LOCAL, 0))
         vless_port = remote.getsockname()[1]
+        if simulate_tun:
+            # Feed TLS directly to the same adapter rules with only a numeric
+            # destination. The only possible source of a domain is TLS SNI.
+            adapter.bind((LOCAL, 0))
+            adapter_port = adapter.getsockname()[1]
+            config["inbounds"].append({
+                "type": "direct", "tag": "adapter", "network": "tcp",
+                "listen": LOCAL, "listen_port": adapter_port,
+                "override_address": ADAPTER_IP, "override_port": 443,
+            })
     # Keep the generated selector and route rules. Both exits are local HTTP
     # mocks, and even an unexpected resolver lookup could only hit loopback.
     config.pop("experimental", None)
@@ -129,7 +143,7 @@ def local_core(config, peers, waiting):
                     if core.poll() is not None or time.monotonic() > deadline:
                         raise
                     time.sleep(0.03)
-            yield port
+            yield port, adapter_port
         finally:
             core.terminate()
             try:
@@ -141,12 +155,13 @@ def local_core(config, peers, waiting):
 
 def probe(client, proxy, target, name, waiting=False):
     with socket.create_connection((LOCAL, proxy), timeout=5) as conn:
-        conn.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
         try:
-            status = header(conn).split()[1]
-            if waiting and status in (b"502", b"503"):
-                return
-            assert status == b"200", status
+            if target is not None:
+                conn.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+                status = header(conn).split()[1]
+                if waiting and status in (b"502", b"503"):
+                    return
+                assert status == b"200", status
             with client.wrap_socket(conn, server_hostname=name) as tls:
                 tls.sendall(f"GET / HTTP/1.1\r\nHost: {name}\r\n\r\n".encode())
                 with tls.makefile("rb") as response:
@@ -161,7 +176,8 @@ def probe(client, proxy, target, name, waiting=False):
 def main():
     cases = json.load(sys.stdin)
     with tempfile.TemporaryDirectory(prefix="simplevpn-proxy-") as directory:
-        server, client = tls_contexts(Path(directory))
+        names = {HOST, ALIAS} | {name for case in cases for name in case.get("sites", {})}
+        server, client = tls_contexts(Path(directory), names)
         with ExitStack() as stack:
             peers = {tag: stack.enter_context(socketserver.ThreadingTCPServer((LOCAL, 0), Peer))
                      for tag in ("fixture", "direct")}
@@ -175,9 +191,20 @@ def main():
                 stack.callback(worker.join)
                 stack.callback(peer.shutdown)
             for case in cases:
-                expected = case["expected"]
+                expected = case.get("expected")
                 waiting = expected == "WAIT"
-                with local_core(case["config"], peers, waiting) as proxy:
+                sites = case.get("sites", {})
+                with local_core(case["config"], peers, waiting, bool(sites)) as (proxy, adapter):
+                    if sites:
+                        for name, route in sites.items():
+                            target = name + ":443"
+                            got = probe(client, proxy, target, ALIAS)
+                            want = f"X-Route: {route} {target}"
+                            assert got == want, ("CONNECT", name, got, want)
+                            got = probe(client, adapter, None, name)
+                            want = f"X-Route: {route} {ADAPTER_IP}:443"
+                            assert got == want, ("TLS", name, got, want)
+                        continue
                     if waiting:
                         hits = [p.hits for p in peers.values()]
                         assert probe(client, proxy, HOST + ":443", HOST, True) is None

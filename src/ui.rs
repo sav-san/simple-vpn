@@ -209,6 +209,7 @@ pub struct Ui {
     target: String,
     editor: String,
     route: String,
+    youtube_bundle: Option<bool>,
     processes: V,
     message: String,
     toast: Option<(Instant, String)>,
@@ -225,6 +226,7 @@ impl Ui {
     fn open(&mut self, dialog: &'static str) {
         self.dialog = dialog;
         self.editor.clear();
+        self.youtube_bundle = None;
         self.message.clear();
         self.autofocus = true;
     }
@@ -241,8 +243,13 @@ impl Ui {
                     self.message = s(&data).to_owned()
                 }
             }
-            "paste" | "qr" if self.dialog == "add" && data.is_string() => {
-                self.editor = s(&data).to_owned()
+            "paste" | "qr"
+                if (self.dialog == "add" || (cmd == "paste" && self.dialog == "site"))
+                    && data.is_string() =>
+            {
+                self.editor = s(&data).to_owned();
+                self.youtube_bundle = None;
+                self.message.clear();
             }
             "pickPath" if matches!(self.dialog, "folder" | "file") && data.is_string() => {
                 self.editor = s(&data).to_owned()

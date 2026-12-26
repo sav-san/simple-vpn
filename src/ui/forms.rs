@@ -1,5 +1,6 @@
 use super::Ui;
 use super::*;
+use crate::config::{site_host, sorted_rules, youtube_host, YOUTUBE_DOMAINS};
 
 pub(super) fn button(
     ui: &mut egui::Ui,
@@ -353,7 +354,7 @@ fn entry(
     hint: &str,
     focus: bool,
     t: Theme,
-) {
+) -> bool {
     let mut area = ui.new_child(
         UiBuilder::new()
             .id_salt(id)
@@ -391,6 +392,7 @@ fn entry(
         7,
         if resp.has_focus() { t.text } else { t.edge },
     );
+    resp.changed()
 }
 fn pair(ui: &mut egui::Ui, primary: &str, kind: &str, t: Theme) -> (bool, bool) {
     ui.add_space(12.);
@@ -557,7 +559,7 @@ impl Ui {
                     }
                     ui.ctx().request_repaint();
                 }
-                subhead(ui, "Маршрутизация приложений", t);
+                subhead(ui, "Маршрутизация приложений и сайтов", t);
                 if state["killSwitch"] == true {
                     let r = block(ui, 50., t);
                     left(
@@ -575,7 +577,7 @@ impl Ui {
                         14.,
                         t.text,
                     );
-                    paragraph(ui,"Kill Switch приостанавливает все исключения. Ваши правила для файлов и папок сохранены.",t.muted);
+                    paragraph(ui,"Kill Switch приостанавливает все исключения. Правила для сайтов, файлов и папок сохранены.",t.muted);
                     subhead(ui, "Способ подключения", t);
                     paragraph(ui,"TUN обязателен. Локальный DNS отключён. В меню справа можно дополнительно включить системный прокси Windows и выбрать стек TUN.",t.muted);
                     paragraph(ui,"Чтобы вернуть прямой доступ в интернет без VPN, выключите Kill Switch вверху этой страницы.",t.muted);
@@ -617,28 +619,31 @@ impl Ui {
                         send("options", settings(state, "defaultRoute", json!(route)));
                     }
                     let buttons = band(ui, 35.);
-                    let width = (buttons.width() - 16.) / 3.;
-                    for (i, (cmd, text, glyph)) in [
-                        ("file", "Файл .exe", "file"),
-                        ("processes", "Из процессов", "process"),
+                    let compact = buttons.width() < 404.;
+                    let width = (buttons.width() - 3. * 8. - 28.) / 4.;
+                    let mut x = buttons.left();
+                    for (cmd, text, glyph) in [
+                        ("file", if compact { "Файл" } else { "Файл .exe" }, "file"),
+                        (
+                            "processes",
+                            if compact {
+                                "Процессы"
+                            } else {
+                                "Из процессов"
+                            },
+                            "process",
+                        ),
                         ("folder", "Папка", "folder"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if button(
-                            ui,
-                            bounds(
-                                buttons.left() + i as f32 * (width + 8.),
-                                buttons.top(),
-                                width,
-                                35.,
-                            ),
-                            text,
-                            glyph,
-                            if i == 1 { "primary" } else { "" },
-                            t,
-                        ) {
+                        ("site", "Сайт", "servers"),
+                    ] {
+                        let w = if cmd == "processes" {
+                            width + 28.
+                        } else {
+                            width
+                        };
+                        let rect = bounds(x, buttons.top(), w, 35.);
+                        x += w + 8.;
+                        if button(ui, rect, text, glyph, "", t) {
                             self.open(cmd);
                             self.route = if state["defaultRoute"] == "vpn" {
                                 "direct"
@@ -657,22 +662,55 @@ impl Ui {
                     for (i, rule) in rules.iter().enumerate() {
                         let r = block(ui, 72., t);
                         let path = s(&rule["path"]);
-                        let file = path
-                            .trim_end_matches('\\')
-                            .rsplit('\\')
-                            .next()
-                            .unwrap_or(path);
-                        limited(
-                            ui.painter(),
-                            bounds(r.left() + 13., r.top() + 9., r.width() - 199., 28.),
-                            file,
-                            14.,
-                            t.text,
-                        );
+                        let site = rule["kind"] == "site";
+                        let bundle = site && rule["youtube"] == true;
+                        let group_title;
+                        let (title, detail) = if bundle {
+                            group_title = format!("YouTube · {} доменов", YOUTUBE_DOMAINS.len());
+                            (
+                                group_title.as_str(),
+                                "youtube.com · видео, обложки и короткие ссылки",
+                            )
+                        } else if site {
+                            (
+                                path.strip_prefix("https://").unwrap_or(path),
+                                "Сайт и все его поддомены",
+                            )
+                        } else {
+                            (
+                                path.trim_end_matches('\\')
+                                    .rsplit('\\')
+                                    .next()
+                                    .unwrap_or(path),
+                                path,
+                            )
+                        };
+                        let mut title_r =
+                            bounds(r.left() + 13., r.top() + 9., r.width() - 199., 28.);
+                        if site {
+                            icon(
+                                ui.painter(),
+                                "servers",
+                                title_r.left_center() + vec2(8., 0.),
+                                16.,
+                                t.muted,
+                            );
+                            title_r.min.x += 24.;
+                        }
+                        limited(ui.painter(), title_r, title, 14., t.text);
                         let path_r = bounds(r.left() + 13., r.top() + 42., r.width() - 26., 20.);
-                        limited(ui.painter(), path_r, path, 11., t.muted);
-                        ui.interact(path_r, ui.id().with(("path", i)), Sense::hover())
-                            .on_hover_text(path);
+                        limited(ui.painter(), path_r, detail, 11., t.muted);
+                        let info = if site {
+                            Rect::from_min_max(r.min, r.right_bottom() - vec2(185., 0.))
+                        } else {
+                            path_r
+                        };
+                        let hover = ui.interact(info, ui.id().with(("path", i)), Sense::hover());
+                        if bundle {
+                            hover.on_hover_text(YOUTUBE_DOMAINS.join("\n"));
+                        } else {
+                            hover.on_hover_text(path);
+                        }
                         if let Some(route) = choose(
                             ui,
                             bounds(r.right() - 175., r.top() + 8., 128., 32.),
@@ -696,9 +734,17 @@ impl Ui {
                             send("options", settings(state, "rules", V::Array(updated)));
                         }
                     }
-                    paragraph(ui, "Правило для файла важнее правила для папки. Для вложенных папок действует ближайшее к файлу правило.", t.muted);
+                    if rules.iter().any(|r| r["kind"] == "site") {
+                        paragraph(ui, "Сайт имеет приоритет над приложением. Для поддомена можно задать отдельное правило.", t.muted);
+                        paragraph(ui, "Для браузера рекомендуем «Смешанный» режим с прокси и TUN. Если домен не распознан, применяются правила приложений и маршрут для остального трафика.", t.muted);
+                    } else {
+                        paragraph(ui, "Чтобы направить через VPN только выбранные сайты, укажите для остального трафика «Напрямую» и добавьте сайт с направлением «Через VPN».", t.muted);
+                    }
+                    if rules.iter().any(|r| r["kind"] != "site") {
+                        paragraph(ui, "Правило для файла важнее правила для папки. Для вложенных папок действует ближайшее к файлу правило.", t.muted);
+                    }
                 } else {
-                    paragraph(ui, "Чтобы настроить отдельные приложения и папки, выберите «По правилам». Сохранённые правила сейчас не действуют.", t.muted);
+                    paragraph(ui, "Чтобы настроить сайты, приложения и папки, выберите «По правилам». Сохранённые правила сейчас не действуют.", t.muted);
                 }
                 subhead(ui, "Способ подключения", t);
                 paragraph(ui, "В меню справа можно включить прокси Windows, TUN или оба сразу. Прокси используют только совместимые приложения. TUN охватывает и остальные.", t.muted);
@@ -786,6 +832,119 @@ impl Ui {
         }
     }
 
+    fn site_dialog(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &V,
+        focus: bool,
+        t: Theme,
+        send: &mut SendAction<'_>,
+    ) -> bool {
+        if state["mode"] != "mixed" || state["killSwitch"] == true {
+            paragraph(
+                ui,
+                "Правила сайтов доступны в режиме «По правилам» с выключенным Kill Switch.",
+                t.muted,
+            );
+            return full(ui, "Закрыть", "", "", t);
+        }
+        paragraph(ui, "Вставьте HTTPS-ссылку. Правило охватит весь домен и его поддомены. Путь, параметры и порт не сохраняются.", t.muted);
+        let row = band(ui, 40.);
+        if entry(
+            ui,
+            Rect::from_min_max(row.min, row.max - vec2(99., 0.)),
+            &mut self.editor,
+            "site",
+            "https://youtube.com",
+            focus,
+            t,
+        ) {
+            self.message.clear();
+            self.youtube_bundle = None;
+        }
+        if button(
+            ui,
+            bounds(row.right() - 91., row.top(), 91., 40.),
+            "Вставить",
+            "",
+            "",
+            t,
+        ) {
+            send("paste", V::Null);
+        }
+
+        ui.add_space(12.);
+        let row = band(ui, 34.);
+        left(ui.painter(), row.left_center(), "Направление", 14., t.text);
+        if let Some(action) = choose(
+            ui,
+            bounds(row.right() - 147., row.top(), 147., 33.),
+            &self.route,
+            false,
+            t,
+        ) {
+            self.route = action.to_owned();
+            self.youtube_bundle = None;
+            self.message.clear();
+        }
+        ui.add_space(10.);
+        let host = site_host(&self.editor).ok();
+        let youtube = host.as_deref().is_some_and(youtube_host);
+        let mut bundle = youtube && self.youtube_bundle.unwrap_or(self.route == "vpn");
+        if youtube {
+            if check_row(
+                ui,
+                "Включить связанные домены YouTube",
+                "Видео, обложки и короткие ссылки",
+                bundle,
+                None,
+                t,
+            ) {
+                bundle = !bundle;
+                self.youtube_bundle = Some(bundle);
+                self.message.clear();
+            }
+            ui.add_space(6.);
+        }
+        if bundle {
+            paragraph(ui, &YOUTUBE_DOMAINS.join(", "), t.muted);
+        } else if let Some(host) = host {
+            paragraph(ui, &format!("Правило для {host} и его поддоменов"), t.muted);
+        }
+        if self.route == "direct" {
+            paragraph(
+                ui,
+                "При прямом подключении сайт увидит ваш настоящий IP.",
+                t.danger,
+            );
+        } else if state["defaultRoute"] == "direct" {
+            paragraph(
+                ui,
+                "Если домен не распознан и нет правила приложения, соединение пойдёт напрямую.",
+                t.muted,
+            );
+        }
+        let (cancel, add) = pair(ui, "Добавить", "primary", t);
+        if add {
+            let mut rule = json!({"kind":"site","path":self.editor,"action":self.route});
+            if bundle {
+                rule["youtube"] = json!(true);
+            }
+            let mut rules = list(&state["rules"]).to_vec();
+            rules.push(rule);
+            // Keep paths and query strings local to the editor.
+            match sorted_rules(&V::Array(rules)) {
+                Ok(rules) => {
+                    self.pending = true;
+                    self.message.clear();
+                    send("options", settings(state, "rules", rules));
+                }
+                Err(message) => self.message = message,
+            }
+        }
+        cancel
+    }
+
     pub(super) fn draw_modal(
         &mut self,
         ctx: &Context,
@@ -811,6 +970,7 @@ impl Ui {
             "menu" => "Серверы",
             "processes" => "Запущенные приложения",
             "folder" => "Добавить папку",
+            "site" => "Добавить сайт",
             _ => "Добавить приложение",
         };
         let frame = Frame::NONE
@@ -832,6 +992,7 @@ impl Ui {
             if glyph_button(ui,Rect::from_center_size(heading.right_center()-vec2(14.,0.),Vec2::splat(28.)),"close","Закрыть",t){close=true}
             ui.add_space(15.);
             match key{
+                "site"=>close|=self.site_dialog(ui,state,focus,t,send),
                 "killOn"|"killOff"=>{
                     close|=self.confirm_protection(ui,state,key=="killOn",t,send);
                 }

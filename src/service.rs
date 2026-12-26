@@ -1244,11 +1244,19 @@ mod tests {
             .unwrap();
         assert_eq!(state["phase"], "stopped");
         assert_eq!(state["selectedId"], state["groups"][0]["servers"][0]["id"]);
-        let rules = json!([{"kind":"folder","path":"C:/Apps","action":"direct"}]);
+        let rules = json!([{"kind":"folder","path":"C:/Apps","action":"direct"},
+            {"kind":"site","path":"https://www.youtube.com/watch?v=private-id","action":"vpn","youtube":true}]);
         let mut options = json!({"mode":"mixed","auto":false,"defaultRoute":"vpn","rules":rules,
             "connection":"both","tunStack":"gvisor","localDns":true});
         let saved = svc.command("options", options.clone()).unwrap();
         assert_eq!(saved["connection"], "both");
+        assert_eq!(
+            saved["rules"][0],
+            json!({"kind":"site","path":"https://youtube.com","action":"vpn","youtube":true})
+        );
+        assert!(!fs::read_to_string(&svc.file)
+            .unwrap()
+            .contains("private-id"));
         assert_eq!(saved["tunStack"], "gvisor");
         assert_eq!(saved["localDns"], true);
         options["connection"] = json!("unsupported");

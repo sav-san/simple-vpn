@@ -3,6 +3,9 @@
 use serde_json::{json, Value as V};
 use std::{collections::HashSet, net::TcpListener};
 
+mod sites;
+pub(crate) use sites::{site_host, youtube_host, YOUTUBE_DOMAINS};
+
 /// OS traffic capture is independent from the per-application routing policy.
 /// Existing installations keep TUN and do not silently take over Windows proxy settings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +86,13 @@ fn expand(path: &str) -> Result<String, String> {
 fn normalize(rule: &V) -> Result<V, String> {
     let kind = rule["kind"].as_str().ok_or(RULE_ERROR)?;
     let action = rule["action"].as_str().ok_or(RULE_ERROR)?;
-    if !matches!(kind, "file" | "folder") || !ROUTES.contains(&action) {
+    if !ROUTES.contains(&action) {
+        return Err(RULE_ERROR.into());
+    }
+    if kind == "site" {
+        return sites::normalize(rule, action);
+    }
+    if !matches!(kind, "file" | "folder") {
         return Err(RULE_ERROR.into());
     }
     let path = expand(rule["path"].as_str().ok_or(RULE_ERROR)?)?;
@@ -136,12 +145,18 @@ pub fn sorted_rules(rules: &V) -> Result<V, String> {
     for r in rules {
         let rule = normalize(r)?;
         if !seen.insert(rule["path"].as_str().unwrap().to_lowercase()) {
-            return Err("Для этого пути уже есть правило.".into());
+            return Err(if rule["kind"] == "site" {
+                "Для этого сайта уже есть правило."
+            } else {
+                "Для этого пути уже есть правило."
+            }
+            .into());
         }
         out.push(rule);
     }
     out.sort_by_key(|r| {
         (
+            r["kind"] != "site",
             r["kind"] == "folder",
             std::cmp::Reverse(r["path"].as_str().unwrap().encode_utf16().count()),
         )
@@ -242,6 +257,7 @@ pub(crate) fn build(
     }
     let mut inbounds = Vec::new();
     let mut rules = Vec::new();
+    let mut find_process = false;
     if !probe_only {
         if mode != "direct" && !capture.local_dns {
             let mut protected = dns["servers"][0].clone();
@@ -278,19 +294,19 @@ pub(crate) fn build(
             }
         }
         if mixed && !cfg["rules"].is_null() {
-            rules.extend(
-                sorted_rules(&cfg["rules"])?
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(process_rule),
-            );
+            let sorted = sorted_rules(&cfg["rules"])?;
+            let sorted = sorted.as_array().unwrap();
+            let (sites, programs) =
+                sorted.split_at(sorted.partition_point(|r| r["kind"] == "site"));
+            sites::routes(sites, capture.tun(), &mut rules);
+            find_process = !programs.is_empty();
+            rules.extend(programs.iter().map(process_rule));
         }
     }
     let controller = format!("127.0.0.1:{port}");
     Ok(json!({
         "log":{"level":"warn"},"dns":dns,"inbounds":inbounds,"outbounds":outbounds,
-        "route":{"auto_detect_interface":!probe_only && capture.tun(),"default_domain_resolver":"bootstrap","find_process":mixed&&!probe_only,"rules":rules,"final":tag(if mixed {fallback}else{mode})},
+        "route":{"auto_detect_interface":!probe_only && capture.tun(),"default_domain_resolver":"bootstrap","find_process":find_process,"rules":rules,"final":tag(if mixed {fallback}else{mode})},
         "experimental":{"clash_api":{"external_controller":controller,"secret":secret,"access_control_allow_origin":[format!("http://{controller}")]}}
     }))
 }

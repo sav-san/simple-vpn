@@ -450,3 +450,73 @@ fn kill_switch_requires_deliberate_confirmation_and_locks_conflicts() {
 fn protection_preview() {
     exercise_protection(true);
 }
+
+fn exercise_site_rules(render: bool) {
+    let mut state = fixture(crate::now());
+    state["connection"] = json!("both");
+    state["defaultRoute"] = json!("direct");
+    let mut app = Preview::default();
+    let data = Value::Null;
+    let site_button = pos2(464., 390.);
+    let submit = |app: &Preview| {
+        let modal = app
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::new(("modal", "site"))))
+            .expect("site dialog");
+        modal.right_bottom() - vec2(78., 40.)
+    };
+    let paste = |app: &mut Preview, state: &Value, url: &str| {
+        app.ui.receive("paste", json!(url));
+        for _ in 0..3 {
+            app.frame(state, &data, vec![], None);
+        }
+    };
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(32., 189.));
+    app.click(&state, &data, site_button);
+    paste(&mut app, &state, "http://example.org/");
+    app.click(&state, &data, submit(&app));
+    assert!(app.options.is_empty(), "invalid URL must stay local");
+    paste(&mut app, &state, "https://youtu.be/demo?t=10#clip");
+    app.frame(&state, &data, vec![], render.then_some("-SiteAdd"));
+    let folder = state["rules"][0].clone();
+    let bundle = json!({"kind":"site","path":"https://youtube.com","action":"vpn","youtube":true});
+    let rules = json!([bundle, folder]);
+    app.change_option(&mut state, &data, submit(&app), "rules", rules);
+    app.frame(&state, &data, vec![], render.then_some("-SiteRules"));
+
+    // Changing direction keeps the group intact, removing it preserves the app.
+    app.click(&state, &data, pos2(434., 443.));
+    let mut rules = state["rules"].clone();
+    rules[0]["action"] = json!("direct");
+    app.change_option(&mut state, &data, pos2(423., 511.), "rules", rules);
+    app.change_option(
+        &mut state,
+        &data,
+        pos2(484., 443.),
+        "rules",
+        json!([folder]),
+    );
+    state["defaultRoute"] = json!("vpn");
+    app.click(&state, &data, site_button);
+    paste(&mut app, &state, "https://www.youtube.com/watch?v=private");
+    let single = json!({"kind":"site","path":"https://www.youtube.com","action":"direct"});
+    app.change_option(
+        &mut state,
+        &data,
+        submit(&app),
+        "rules",
+        json!([single, folder]),
+    );
+}
+
+#[test]
+fn website_dialog_validates_and_sends_only_domains() {
+    exercise_site_rules(false);
+}
+
+#[test]
+#[ignore = "software rasterization of website rules and the Add Site dialog"]
+fn website_preview() {
+    exercise_site_rules(true);
+}

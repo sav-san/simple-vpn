@@ -341,7 +341,8 @@ mod tests {
     #[test]
     fn direct_routes_proxy_only_and_local_dns_cannot_survive_strict_mode() {
         let mut cfg = json!({"connection":"proxy","mode":"mixed","localDns":true,"defaultRoute":"direct",
-            "rules":[{"kind":"folder","path":"C:/apps","action":"direct"}],
+            "rules":[{"kind":"folder","path":"C:/apps","action":"direct"},
+                {"kind":"site","path":"https://example.org","action":"direct"}],
             "groups":[{"servers":[{"id":"one","outbound":{"type":"vless","server":"example.com","server_port":443}}]}]});
         cfg["killSwitch"] = json!(true);
         let build = |cfg: &V| crate::config::build(cfg, false, &["one".into()], 1234, "token");
@@ -359,7 +360,7 @@ mod tests {
         assert_eq!(core["inbounds"][0]["strict_route"], false);
         assert_eq!(core["route"]["rules"].as_array().unwrap().len(), 1);
         assert_eq!(core["route"]["rules"][0]["action"], "hijack-dns");
-        assert_eq!(cfg["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg["rules"].as_array().unwrap().len(), 2);
         for (key, value) in [
             ("mode", json!("direct")),
             ("mode", json!("mixed")),

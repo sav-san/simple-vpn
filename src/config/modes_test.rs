@@ -160,3 +160,52 @@ fn every_capture_stack_and_dns_combination_preserves_application_policy() {
         }
     }
 }
+
+#[test]
+fn site_detection_is_limited_to_active_split_routing_and_the_adapter() {
+    let mut cfg = profile();
+    cfg["rules"] = json!([{"kind":"site","path":"https://www.youtube.com/watch?v=secret","action":"vpn","youtube":true}]);
+    for connection in ["proxy", "tun", "both"] {
+        cfg["connection"] = json!(connection);
+        for local in [false, true] {
+            cfg["localDns"] = json!(local);
+            for mode in ["mixed", "vpn", "direct"] {
+                cfg["mode"] = json!(mode);
+                let c = generated(&cfg, false);
+                check_core(
+                    &c,
+                    &format!("site rules {connection} local DNS {local} mode {mode}"),
+                );
+                assert_eq!(c["route"]["find_process"], false);
+                let rules = c["route"]["rules"].as_array().unwrap();
+                let sniff = rules
+                    .iter()
+                    .filter(|r| r["action"] == "sniff")
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    sniff.len(),
+                    usize::from(mode == "mixed" && connection != "proxy")
+                );
+                if let Some(first) = sniff.first() {
+                    assert_eq!(first["inbound"], "adapter");
+                    assert_eq!(first["sniffer"], json!(["tls", "http", "quic"]));
+                    assert_eq!(rules[0]["action"], "hijack-dns");
+                }
+                let count = rules
+                    .iter()
+                    .filter(|r| r.get("domain_suffix").is_some())
+                    .count();
+                assert_eq!(
+                    count,
+                    if mode == "mixed" {
+                        YOUTUBE_DOMAINS.len()
+                    } else {
+                        0
+                    }
+                );
+                assert!(!c.to_string().contains("watch?v=secret"));
+                assert_eq!(generated(&cfg, true)["route"]["rules"], json!([]));
+            }
+        }
+    }
+}
