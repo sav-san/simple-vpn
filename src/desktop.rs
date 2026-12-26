@@ -288,6 +288,20 @@ fn tray_enabled() -> bool {
     false
 }
 
+// Enqueue once per program launch, including a shortcut that activates
+// an existing tray process. Merely changing tabs or showing the tray UI
+// never triggers repeated downloads from the desktop polling loop.
+fn notify_startup() {
+    thread::spawn(|| {
+        for _ in 0..30 {
+            if action("appStarted", V::Null).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
 pub fn run() -> Result<()> {
     if crate::sysproxy::has_backup() {
         let _ = crate::proxy_watch::ensure();
@@ -387,6 +401,7 @@ pub fn run() -> Result<()> {
                 if cmd != "show" {
                     return Err("Команда не поддерживается.".into());
                 }
+                notify_startup();
                 second.show();
                 if data.is_string() {
                     second.event("import-url", data)
@@ -396,6 +411,7 @@ pub fn run() -> Result<()> {
             if deep.is_string() {
                 window.event("import-url", deep)
             }
+            notify_startup();
             thread::spawn(crate::notices::listen);
             let analytics = Arc::new(AtomicBool::new(false));
             let poll = window.clone();

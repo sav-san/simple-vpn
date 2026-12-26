@@ -1,0 +1,396 @@
+//! One worker for all subscriptions. Desktop activation only queues work.
+//! Only the service reads the private URLs, including on an unattended boot.
+use super::*;
+
+const HOUR: u64 = 3_600_000;
+const RETRY_MS: u64 = 5 * 60_000;
+
+pub(super) fn hours(value: &V) -> Option<u64> {
+    value.as_u64().filter(|n| REFRESH_HOURS.contains(n))
+}
+
+#[derive(Default)]
+pub(super) struct Schedule {
+    // IDs only. Overlapping service and desktop starts share outstanding work.
+    startup: HashSet<String>,
+    retries: HashMap<String, u64>,
+    // A transfer can itself break the quiet window. Keep its result until it
+    // is safe to reload, instead of perpetually downloading the same data.
+    staged: HashMap<String, V>,
+}
+
+impl Schedule {
+    pub(super) fn clear(&mut self, id: &str) {
+        self.startup.remove(id);
+        self.retries.remove(id);
+        self.staged.remove(id);
+    }
+
+    fn due(&self, group: &V, interval: u64, now: u64, idle: bool) -> bool {
+        if text(&group["url"]).is_empty() {
+            return false;
+        }
+        let id = text(&group["id"]);
+        if self.startup.contains(id) {
+            return true;
+        }
+        idle && match self.retries.get(id) {
+            Some(deadline) => now >= *deadline,
+            None => now.saturating_sub(group["updated"].as_u64().unwrap_or(0)) >= interval,
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn queue_startup(&mut self) {
+        for g in list(&self.cfg["groups"]) {
+            if !text(&g["url"]).is_empty() {
+                let id = text(&g["id"]);
+                self.refresh.clear(id);
+                self.refresh.startup.insert(id.to_owned());
+            }
+        }
+    }
+
+    fn interval(&self) -> u64 {
+        hours(&self.cfg["refreshHours"]).unwrap_or(1) * HOUR
+    }
+
+    fn can_refresh(&self, at: u64) -> bool {
+        if self.closing
+            || self.uninstall_until > at
+            || self.protection.check().is_err()
+            || self.test.is_some()
+            || self.test_status["started"].is_number() && self.test_status["finished"].is_null()
+        {
+            return false;
+        }
+        let snap = self.live.as_ref().map(|l| l.monitor.snapshot());
+        let state = snap.as_ref().unwrap_or(&self.pending);
+        if matches!(
+            text(&state["phase"]),
+            "starting" | "testing" | "switching" | "degraded"
+        ) || (self.live.is_some() && state["phase"] == "stopped")
+            || (state["check"]["started"].is_number() && state["check"]["finished"].is_null())
+        {
+            return false;
+        }
+        !self.protection.enabled || (state["phase"] == "online" && state["activeId"].is_string())
+    }
+}
+
+impl Service {
+    pub(super) fn run_refresh_worker(self: Arc<Self>) {
+        loop {
+            if !self.traffic.lock().unwrap().waiting_for_network() {
+                self.refresh_once(
+                    |after| self.traffic.lock().unwrap().idle_for_refresh(now(), after),
+                    group,
+                );
+            }
+            thread::sleep(Duration::from_secs(2));
+            if self.inner.lock().unwrap().closing {
+                break;
+            }
+        }
+    }
+
+    fn refresh_once(
+        self: &Arc<Self>,
+        idle: impl Fn(u64) -> bool,
+        fetch: impl FnOnce(&str, &V) -> R<V>,
+    ) {
+        let (old, staged) = {
+            let Ok(_gate) = self.commands.try_lock() else {
+                return;
+            };
+            let mut i = self.inner.lock().unwrap();
+            let at = now();
+            let quiet = i.refresh.startup.is_empty() && idle(0);
+            let interval = i.interval();
+            let Some(g) = list(&i.cfg["groups"])
+                .iter()
+                .find(|g| i.refresh.due(g, interval, at, quiet))
+            else {
+                return;
+            };
+            if !i.can_refresh(at) {
+                return;
+            }
+            let old = g.clone();
+            let staged = i.refresh.staged.remove(text(&old["id"])).filter(|fresh| {
+                at.saturating_sub(fresh["updated"].as_u64().unwrap_or_default()) < interval
+            });
+            (old, staged)
+        };
+
+        // HTTPS may take 15 s. Keep Stop, the Kill Switch and settings responsive.
+        let result = staged
+            .map(Ok)
+            .unwrap_or_else(|| fetch(text(&old["url"]), &old));
+        let _gate = self.commands.lock().unwrap();
+        let id = text(&old["id"]);
+        let outcome = {
+            let mut i = self.inner.lock().unwrap();
+            // Don't resurrect a deleted group or overwrite a newer manual update.
+            let Some(pos) = list(&i.cfg["groups"]).iter().position(|g| *g == old) else {
+                return;
+            };
+            if i.closing {
+                return;
+            }
+            match result {
+                Err(e) => Err(e),
+                Ok(fresh) => {
+                    let at = now();
+                    let startup = i.refresh.startup.contains(id);
+                    if !i.refresh.due(&old, i.interval(), at, true) {
+                        return;
+                    }
+                    // Require a sample newer than the response before replacing
+                    // a live route. A game may have started during the transfer.
+                    let downloaded = fresh["updated"].as_u64().unwrap_or(at);
+                    if !i.can_refresh(at)
+                        || (!startup && routing_changed(&old, &fresh) && !idle(downloaded))
+                    {
+                        i.refresh.staged.insert(id.to_owned(), fresh);
+                        return;
+                    }
+                    let cfg = i.cfg.clone();
+                    let wanted = i.wanted;
+                    drop(i);
+                    self.apply_refresh(cfg, pos, fresh, wanted)
+                }
+            }
+        };
+        if outcome.is_err() {
+            let mut i = self.inner.lock().unwrap();
+            i.refresh.clear(id);
+            i.refresh.retries.insert(id.to_owned(), now() + RETRY_MS);
+            i.log("Не удалось обновить подписку");
+        }
+    }
+
+    pub(super) fn apply_refresh(
+        self: &Arc<Self>,
+        mut cfg: V,
+        pos: usize,
+        fresh: V,
+        wanted: bool,
+    ) -> R<()> {
+        let old = &cfg["groups"][pos];
+        let id = text(&old["id"]).to_owned();
+        let changed = routing_changed(old, &fresh);
+        cfg["selectedId"] = refreshed_selection(old, &fresh, &cfg["selectedId"]);
+        cfg["groups"][pos] = fresh;
+        self.commit(cfg, changed, wanted)?;
+        let mut i = self.inner.lock().unwrap();
+        i.refresh.clear(&id);
+        i.log("Подписка обновлена");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_profile(test: impl FnOnce(&Arc<Service>, &std::path::Path)) {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("private")).unwrap();
+        let mut cfg = empty();
+        let mut remote = group("trojan://fake@proxy.example:443#Latvia", &V::Null).unwrap();
+        remote["url"] = json!("https://provider.invalid/sub");
+        let local = group("trojan://fake@other.example:443#Sweden", &V::Null).unwrap();
+        cfg["selectedId"] = remote["servers"][0]["id"].clone();
+        cfg["groups"] = json!([remote, local]);
+        channel::atomic(&root.join("private/settings.json"), &cfg).unwrap();
+        let svc = Service::load(root.clone()).unwrap();
+        test(&svc, &root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn unexpected(_: &str, _: &V) -> R<V> {
+        panic!("no download should be made")
+    }
+
+    fn refreshed(url: &str, old: &V) -> R<V> {
+        assert_eq!(url, "https://provider.invalid/sub");
+        let mut next = old.clone();
+        next["title"] = json!("New title");
+        next["updated"] = json!(now());
+        Ok(next)
+    }
+
+    #[test]
+    fn interval_is_validated_persisted_and_does_not_restart_the_service() {
+        with_profile(|svc, root| {
+            let state = svc.command("state", V::Null).unwrap();
+            assert_eq!(state["refreshHours"], 1);
+            let serial = svc.inner.lock().unwrap().serial;
+            for h in REFRESH_HOURS {
+                let v = svc.command("refreshHours", json!(h)).unwrap();
+                assert_eq!(v["refreshHours"], h);
+                assert_eq!(v["selectedId"], state["selectedId"]);
+                assert_eq!(v["groups"], state["groups"]);
+                assert_eq!(svc.inner.lock().unwrap().serial, serial);
+            }
+            for bad in [json!(0), json!(3), json!(-1), json!("2"), V::Null] {
+                assert!(svc.command("refreshHours", bad).is_err());
+            }
+            let reloaded = Service::load(root.to_owned()).unwrap();
+            assert_eq!(
+                reloaded.command("state", V::Null).unwrap()["refreshHours"],
+                24
+            );
+        });
+    }
+
+    #[test]
+    fn scheduled_refresh_needs_both_expiry_and_idle_for_every_interval() {
+        let g = json!({"url":"https://provider.invalid/sub", "id":"a", "updated":500});
+        let mut schedule = Schedule::default();
+        for h in REFRESH_HOURS {
+            let interval = h * HOUR;
+            assert!(!schedule.due(&g, interval, 499 + interval, true));
+            assert!(!schedule.due(&g, interval, 500 + interval, false));
+            assert!(schedule.due(&g, interval, 500 + interval, true));
+        }
+        schedule.retries.insert("a".into(), RETRY_MS);
+        assert!(!schedule.due(&g, HOUR, RETRY_MS - 1, true));
+        assert!(!schedule.due(&g, HOUR, RETRY_MS, false));
+        assert!(schedule.due(&g, HOUR, RETRY_MS, true));
+    }
+
+    #[test]
+    fn startup_coalesces_pending_launches_but_later_launch_fetches_again() {
+        with_profile(|svc, _| {
+            svc.inner.lock().unwrap().queue_startup();
+            svc.command("appStarted", V::Null).unwrap();
+            svc.refresh_once(|_| false, refreshed);
+            let state = svc.command("state", V::Null).unwrap();
+            assert_eq!(state["groups"][0]["title"], "New title");
+            assert!(!state.to_string().contains("provider.invalid"));
+            svc.refresh_once(|_| true, unexpected);
+            svc.command("appStarted", V::Null).unwrap();
+            svc.refresh_once(
+                |_| false,
+                |url, old| {
+                    // Both the RPC gate and the settings lock must be free during HTTPS.
+                    svc.command("refreshHours", json!(6)).unwrap();
+                    let mut next = refreshed(url, old)?;
+                    next["title"] = json!("Later title");
+                    Ok(next)
+                },
+            );
+            let state = svc.command("state", V::Null).unwrap();
+            assert_eq!(state["groups"][0]["title"], "Later title");
+            assert_eq!(state["refreshHours"], 6);
+            svc.refresh_once(|_| true, unexpected);
+        });
+    }
+
+    #[test]
+    fn protection_and_active_tests_defer_startup_without_losing_it() {
+        with_profile(|svc, _| {
+            svc.command("appStarted", V::Null).unwrap();
+            svc.inner.lock().unwrap().protection.enabled = true;
+            svc.refresh_once(|_| true, unexpected);
+            {
+                let mut i = svc.inner.lock().unwrap();
+                i.protection.enabled = false;
+                i.test_status = json!({"started":now()});
+            }
+            svc.refresh_once(|_| true, unexpected);
+            svc.inner.lock().unwrap().test_status = V::Null;
+            for phase in ["starting", "testing", "switching", "degraded"] {
+                svc.inner.lock().unwrap().pending["phase"] = json!(phase);
+                svc.refresh_once(|_| true, unexpected);
+            }
+            svc.inner.lock().unwrap().pending["phase"] = json!("stopped");
+            svc.refresh_once(|_| false, refreshed);
+            assert_eq!(
+                svc.command("state", V::Null).unwrap()["groups"][0]["title"],
+                "New title"
+            );
+        });
+    }
+
+    #[test]
+    fn failed_refresh_preserves_profiles_and_new_launch_bypasses_backoff() {
+        with_profile(|svc, _| {
+            let before = fs::read(&svc.file).unwrap();
+            svc.command("appStarted", V::Null).unwrap();
+            svc.refresh_once(|_| false, |_, _| Err("private error".into()));
+            assert_eq!(fs::read(&svc.file).unwrap(), before);
+            assert!(!svc
+                .command("state", V::Null)
+                .unwrap()
+                .to_string()
+                .contains("private error"));
+            svc.refresh_once(|_| true, unexpected);
+            svc.command("appStarted", V::Null).unwrap();
+            svc.refresh_once(|_| false, refreshed);
+            assert_eq!(
+                svc.command("state", V::Null).unwrap()["groups"][0]["title"],
+                "New title"
+            );
+        });
+    }
+
+    #[test]
+    fn pending_result_cannot_replace_a_newer_manual_update() {
+        with_profile(|svc, _| {
+            svc.command("appStarted", V::Null).unwrap();
+            svc.refresh_once(
+                |_| false,
+                |url, old| {
+                    let cfg = svc.inner.lock().unwrap().cfg.clone();
+                    let mut manual = refreshed(url, old)?;
+                    manual["title"] = json!("Manual");
+                    svc.apply_refresh(cfg, 0, manual, false)?;
+                    refreshed(url, old)
+                },
+            );
+            assert_eq!(
+                svc.command("state", V::Null).unwrap()["groups"][0]["title"],
+                "Manual"
+            );
+        });
+    }
+
+    #[test]
+    fn changed_routes_wait_for_a_fresh_quiet_sample_and_reuse_the_download() {
+        let Some(binary) = std::env::var_os("SING_BOX") else {
+            return;
+        };
+        with_profile(|svc, root| {
+            fs::create_dir(root.join("core")).unwrap();
+            fs::hard_link(&binary, &svc.binary)
+                .or_else(|_| fs::copy(&binary, &svc.binary).map(|_| ()))
+                .unwrap();
+            let serial = {
+                let mut i = svc.inner.lock().unwrap();
+                i.cfg["groups"][0]["updated"] = json!(now() - 2 * HOUR);
+                i.serial
+            };
+            svc.refresh_once(|_| false, unexpected);
+            svc.refresh_once(
+                |after| after == 0,
+                |url, old| {
+                    let mut next = group("trojan://fake@new.example:443#Netherlands", old)?;
+                    next["url"] = json!(url);
+                    Ok(next)
+                },
+            );
+            assert_eq!(svc.inner.lock().unwrap().refresh.staged.len(), 1);
+            svc.refresh_once(|_| false, unexpected);
+            assert_eq!(svc.inner.lock().unwrap().serial, serial);
+            svc.refresh_once(|_| true, unexpected);
+            let i = svc.inner.lock().unwrap();
+            assert!(i.refresh.staged.is_empty());
+            assert_eq!(i.cfg["groups"][0]["servers"][0]["name"], "Netherlands");
+            assert_eq!(i.serial, serial + 1);
+        });
+    }
+}

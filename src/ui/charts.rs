@@ -1,41 +1,6 @@
 use super::Ui;
 use super::*;
 
-fn segments(ui: &mut egui::Ui, r: Rect, items: &[&str], selected: usize, t: Theme) -> usize {
-    let p = ui.painter().clone();
-    p.rect_filled(r, 8, t.bar);
-    outline(&p, r, 8, t.line);
-    let mut next = selected;
-    let item_w = (r.width() - 6.) / items.len() as f32;
-    for (i, item) in items.iter().enumerate() {
-        let b = bounds(
-            r.min.x + 3. + i as f32 * item_w,
-            r.min.y + 3.,
-            item_w,
-            r.height() - 6.,
-        );
-        let resp = click(ui, b);
-        if resp.clicked() {
-            next = i;
-        }
-        if selected == i || resp.hovered() {
-            p.rect_filled(
-                b.shrink(1.),
-                4,
-                if selected == i { t.selected } else { t.hover },
-            );
-        }
-        label(
-            &p,
-            b.center(),
-            Align2::CENTER_CENTER,
-            item,
-            11.,
-            if selected == i { t.text } else { t.muted },
-        );
-    }
-    next
-}
 fn amount(value: Option<f64>, rate: bool) -> String {
     let Some(mut n) = value else {
         return "—".into();
@@ -122,7 +87,7 @@ impl Ui {
             t,
         )];
     }
-    pub(super) fn analytics(&mut self, ui: &mut egui::Ui, data: &V, t: Theme) {
+    pub(super) fn analytics(&mut self, ui: &mut egui::Ui, data: &V, logs: &[V], t: Theme) {
         let end = now();
         let duration = self.range as i64 * 60000;
         let start = end - duration;
@@ -316,6 +281,7 @@ impl Ui {
             }
             ui.add_space(10.);
         }
+        self.journal(ui, logs, t);
         let header = band(ui, 30.);
         p.circle_filled(header.left_center() + vec2(4., 0.), 3.5, marker);
         left(
@@ -370,5 +336,72 @@ impl Ui {
         }
         ui.add_space(12.);
         ui.label(RichText::new("Весь ПК — сетевые адаптеры со шлюзом, включая VPN и локальную сеть. При раздельной маршрутизации VPN оценивается по активным соединениям. Короткие передачи могут быть пропущены.").size(11.).color(t.muted));
+    }
+
+    fn journal(&mut self, ui: &mut egui::Ui, logs: &[V], t: Theme) {
+        let header = band(ui, 48.);
+        let hit = click(ui, header);
+        if hit.clicked() {
+            self.journal_open = !self.journal_open;
+        }
+        let mut panel = header;
+        let mut entries = Vec::new();
+        if self.journal_open {
+            for item in logs {
+                let message = ui.painter().layout(
+                    s(&item["text"]).to_owned(),
+                    FontId::proportional(13.),
+                    t.text,
+                    ui.available_width() - 96.,
+                );
+                let row = band(ui, message.size().y + 18.);
+                panel = panel.union(row);
+                if ui.is_rect_visible(row) {
+                    entries.push((row, ms(&item["time"]), message));
+                }
+            }
+            if logs.is_empty() {
+                panel = panel.union(band(ui, 38.));
+            }
+            if hit.clicked() {
+                // Even at minimum window height show the newest entries without
+                // scrolling the header off the screen.
+                let mut reveal = panel;
+                reveal.max.y = reveal.bottom().min(reveal.top() + 170.);
+                ui.scroll_to_rect(reveal.expand2(vec2(0., 4.)), None);
+            }
+        }
+        draw_group(
+            ui,
+            &hit,
+            panel,
+            ("logs", "Журнал"),
+            logs.len(),
+            self.journal_open,
+            t,
+        );
+        let p = ui.painter();
+        if self.journal_open && logs.is_empty() {
+            left(
+                p,
+                header.left_bottom() + vec2(13., 15.),
+                "Событий пока нет.",
+                13.,
+                t.muted,
+            );
+        }
+        for (row, time, message) in entries {
+            let inner = row.shrink2(vec2(13., 0.));
+            p.hline(inner.x_range(), inner.top(), Stroke::new(1., t.line));
+            left(
+                p,
+                inner.min + vec2(0., 17.),
+                &date(time, "%H:%M:%S"),
+                11.,
+                t.muted,
+            );
+            p.galley(inner.min + vec2(70., 9.), message, t.text);
+        }
+        ui.add_space(20.);
     }
 }

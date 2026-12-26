@@ -1,5 +1,6 @@
 //! Native immediate-mode view of the public service snapshot. The GUI never
 //! receives outbound credentials or subscription URLs from saved profiles.
+use crate::service::REFRESH_HOURS;
 #[cfg(windows)]
 use eframe::egui;
 use egui::*;
@@ -49,6 +50,13 @@ fn selected(state: &V) -> &str {
     state["activeId"]
         .as_str()
         .unwrap_or_else(|| s(&state["selectedId"]))
+}
+
+fn refresh_hours(state: &V) -> u64 {
+    state["refreshHours"]
+        .as_u64()
+        .filter(|n| REFRESH_HOURS.contains(n))
+        .unwrap_or(1)
 }
 fn settings(v: &V, key: &str, value: V) -> V {
     let mut options = json!({
@@ -112,6 +120,94 @@ fn flag(p: &Painter, name: &str, at: Pos2, size: f32, t: Theme) {
         p.circle_filled(at, size * 0.5, t.edge);
         icon(p, "servers", at, size * 0.8, t.text);
     }
+}
+fn segments(ui: &mut egui::Ui, r: Rect, items: &[&str], selected: usize, t: Theme) -> usize {
+    let p = ui.painter().clone();
+    p.rect_filled(r, 8, t.bar);
+    outline(&p, r, 8, t.line);
+    let mut next = selected;
+    let item_w = (r.width() - 6.) / items.len() as f32;
+    for (i, item) in items.iter().enumerate() {
+        let b = bounds(
+            r.min.x + 3. + i as f32 * item_w,
+            r.min.y + 3.,
+            item_w,
+            r.height() - 6.,
+        );
+        let resp = click(ui, b);
+        if resp.clicked() {
+            next = i;
+        }
+        if selected == i || resp.hovered() {
+            p.rect_filled(
+                b.shrink(1.),
+                4,
+                if selected == i { t.selected } else { t.hover },
+            );
+        }
+        label(
+            &p,
+            b.center(),
+            Align2::CENTER_CENTER,
+            item,
+            11.,
+            if selected == i { t.text } else { t.muted },
+        );
+    }
+    next
+}
+fn draw_group(
+    ui: &egui::Ui,
+    hit: &Response,
+    panel: Rect,
+    (glyph, title): (&str, &str),
+    count: usize,
+    open: bool,
+    t: Theme,
+) {
+    let header = hit.rect;
+    let p = ui.painter();
+    p.rect_filled(panel, 8, t.row);
+    if hit.hovered() || hit.has_focus() {
+        p.rect_filled(header, 8, t.hover);
+    }
+    outline(p, panel, 8, if hit.has_focus() { t.edge } else { t.line });
+    let col = if open || hit.hovered() {
+        t.text
+    } else {
+        t.muted
+    };
+    icon(p, glyph, header.left_center() + vec2(23., 0.), 20., col);
+    let name = p.text(
+        header.left_center() + vec2(43., 0.),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.5),
+        t.text,
+    );
+    let count = count.to_string();
+    let badge = bounds(
+        name.right() + 9.,
+        header.center().y - 10.,
+        15. + 7. * count.len() as f32,
+        20.,
+    );
+    p.rect_filled(badge, 10, t.line);
+    label(
+        p,
+        badge.center(),
+        Align2::CENTER_CENTER,
+        &count,
+        12.,
+        t.muted,
+    );
+    icon(
+        p,
+        if open { "down" } else { "next" },
+        header.right_center() - vec2(24., 0.),
+        18.,
+        col,
+    );
 }
 fn glyph_button(ui: &mut egui::Ui, r: Rect, glyph: &str, hint: &str, t: Theme) -> bool {
     let resp = click(ui, r).on_hover_text(hint);
@@ -177,14 +273,13 @@ impl Theme {
         Color32::from_gray(if self.light { l } else { d })
     }
 }
-const NAV: [(&str, &str); 8] = [
+const NAV: [(&str, &str); 7] = [
     ("expand", "Меню"),
     ("add", "Добавить"),
     ("servers", "Серверы"),
     ("settings", "Настройки"),
-    ("auto", "Автоматизация"),
+    ("route", "Маршрутизация"),
     ("analytics", "Аналитика"),
-    ("logs", "Журнал"),
     ("about", "О приложении"),
 ];
 
@@ -219,6 +314,7 @@ pub struct Ui {
     autofocus: bool,
     range: usize,
     vpn_rate: bool,
+    journal_open: bool,
 }
 impl Ui {
     pub fn analytics_open(&self) -> bool {
@@ -260,6 +356,7 @@ impl Ui {
                 self.open("add");
                 self.editor = s(&data).to_owned();
             }
+            "refreshHours" => self.pending = false,
             "killSwitch" => {
                 self.pending = false;
                 self.open("");
@@ -368,7 +465,17 @@ impl Ui {
                     .map(|(_, v)| *v)
                     .unwrap_or("");
                 let heading = band(&mut main, 38.);
-                left(main.painter(), heading.left_center(), title, 24., t.text);
+                if self.page == "route" {
+                    left(
+                        main.painter(),
+                        heading.left_center(),
+                        "Маршрутизация приложений и сайтов",
+                        (heading.width() / 20.).min(24.),
+                        t.text,
+                    );
+                } else {
+                    left(main.painter(), heading.left_center(), title, 24., t.text);
+                }
                 if self.analytics_open() {
                     self.period_picker(&mut main, heading, t);
                 }
@@ -385,7 +492,7 @@ impl Ui {
                     area.show(&mut main, |u| {
                         u.set_width((r.width() - 6.).max(200.));
                         if self.analytics_open() {
-                            self.analytics(u, analytics, t)
+                            self.analytics(u, analytics, list(&state["logs"]), t)
                         } else {
                             self.settings_page(u, state, t, send)
                         }
@@ -737,7 +844,7 @@ impl Ui {
                     limited(&p, title, s(&g["title"]), 14., t.text);
                     let mut detail = date(ms(&g["updated"]), "%d.%m.%Y, %H:%M");
                     if remote {
-                        detail.push_str(" | Автообновление раз в час")
+                        detail.push_str(&format!(" · Интервал {} ч", refresh_hours(state)));
                     } else {
                         detail.push_str(&format!(" · {}", servers.len()));
                     }

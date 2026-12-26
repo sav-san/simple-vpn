@@ -114,53 +114,14 @@ impl Ui {
                     ui.scroll_to_rect(header, Some(Align::TOP));
                 }
             }
-            let p = ui.painter();
-            p.rect_filled(panel, 8, t.row);
-            if hit.hovered() || hit.has_focus() {
-                p.rect_filled(header, 8, t.hover);
-            }
-            outline(p, panel, 8, if hit.has_focus() { t.edge } else { t.line });
-            let col = if open || hit.hovered() {
-                t.text
-            } else {
-                t.muted
-            };
-            icon(
-                p,
-                section.icon,
-                header.left_center() + vec2(23., 0.),
-                20.,
-                col,
-            );
-            let name = p.text(
-                header.left_center() + vec2(43., 0.),
-                Align2::LEFT_CENTER,
-                section.title,
-                FontId::proportional(14.5),
-                t.text,
-            );
-            let count = count.to_string();
-            let badge = bounds(
-                name.right() + 9.,
-                header.center().y - 10.,
-                15. + 7. * count.len() as f32,
-                20.,
-            );
-            p.rect_filled(badge, 10, t.line);
-            label(
-                p,
-                badge.center(),
-                Align2::CENTER_CENTER,
-                &count,
-                12.,
-                t.muted,
-            );
-            icon(
-                p,
-                if open { "down" } else { "next" },
-                header.right_center() - vec2(24., 0.),
-                18.,
-                col,
+            draw_group(
+                ui,
+                &hit,
+                panel,
+                (section.icon, section.title),
+                count,
+                open,
+                t,
             );
             ui.add_space(8.);
             if !open {

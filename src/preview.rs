@@ -97,6 +97,7 @@ struct Preview {
     labels: Vec<(String, Pos2)>,
     actions: Vec<String>,
     options: Vec<Value>,
+    refresh_requests: Vec<Value>,
     protection_requests: Vec<Value>,
 }
 
@@ -115,6 +116,8 @@ impl Preview {
             self.ui.render(ctx, state, data, &mut |cmd, data| {
                 if cmd == "options" {
                     self.options.push(data);
+                } else if cmd == "refreshHours" {
+                    self.refresh_requests.push(data);
                 } else if cmd == "killSwitch" {
                     self.protection_requests.push(data);
                 }
@@ -299,10 +302,19 @@ fn preview() {
     switching["check"] = json!({"started":now-180,"kind":"manual"});
     app.frame(&switching, &data, vec![], Some("-Switching"));
     app.click(&state, &data, pos2(32., 189.));
-    app.frame(&state, &data, vec![], Some("-Rules"));
+    app.frame(&state, &data, vec![], Some("-Settings"));
+    app.click(&state, &data, pos2(32., 234.));
+    app.frame(&grouped_fixture(), &data, vec![], Some("-Rules"));
+    state["logs"] = json!([
+        {"time":now-31000,"text":"Подписка обновлена"},
+        {"time":now-81000,"text":"Подключено · Latvia"},
+        {"time":now-203000,"text":"Подключено · Germany"}
+    ]);
     app.click(&state, &data, pos2(32., 279.));
     assert!(app.ui.analytics_open());
     app.frame(&state, &data, vec![], Some("-Analytics"));
+    app.click(&state, &data, app.center("Журнал"));
+    app.frame(&state, &data, vec![], Some("-Journal"));
     app.click(&state, &data, pos2(32., 144.));
     assert!(!app.ui.analytics_open());
     app.click(&state, &data, pos2(713., 402.));
@@ -325,7 +337,7 @@ fn preview() {
     app.frame(&state, &data, vec![], Some("-Off"));
     app.click(&state, &data, pos2(777., 231.));
     assert_eq!(app.actions.last().unwrap(), "connect");
-    app.click(&state, &data, pos2(32., 189.));
+    app.click(&state, &data, pos2(32., 234.));
     app.click_label(&state, "Программы");
     app.click_label(&state, "Из процессов");
     assert_eq!(app.actions.last().unwrap(), "processes");
@@ -361,9 +373,10 @@ fn preview() {
     app.ui.receive("options", state.clone());
     app.frame(&state, &data, vec![], None);
     app.frame(&state, &data, vec![], None);
-    app.click(&state, &data, pos2(32., 189.));
-    app.click(&state, &data, pos2(402., 282.));
-    app.change_option(&mut state, &data, pos2(404., 348.), "mode", json!("vpn"));
+    app.click(&state, &data, pos2(32., 234.));
+    app.click_label(&state, "По правилам");
+    let vpn = app.center("Всё через VPN");
+    app.change_option(&mut state, &data, vpn, "mode", json!("vpn"));
     app.click(&state, &data, pos2(32., 144.));
     app.click(&state, &data, pos2(830., 70.));
     app.click(&state, &data, pos2(830., 164.));
@@ -415,6 +428,53 @@ fn preview() {
     state["phase"] = json!("online");
     state["activeId"] = json!("s0");
     app.frame(&state, &data, vec![], Some("-ProxyError"));
+}
+
+#[test]
+fn refresh_interval_is_independent_of_routes_and_connection_options() {
+    let mut state = fixture(crate::now());
+    let mut app = Preview::default();
+    let data = Value::Null;
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(32., 189.));
+    app.center("Обновление подписок");
+    assert!(!app.labels.iter().any(|(s, _)| s == "Программы"));
+    app.click_label(&state, "1 ч"); // default on upgrade
+    assert!(app.actions.is_empty());
+    for hours in [2, 6, 24, 1] {
+        app.click_label(&state, &format!("{hours} ч"));
+        assert_eq!(app.refresh_requests.last(), Some(&json!(hours)));
+        state["refreshHours"] = json!(hours);
+        app.ui.receive("refreshHours", state.clone());
+        app.frame(&state, &data, vec![], None);
+        app.click_label(&state, &format!("{hours} ч")); // already selected
+    }
+    assert_eq!(app.actions, ["refreshHours"; 4]);
+    assert!(app.options.is_empty());
+    app.click(&state, &data, pos2(32., 234.));
+    app.center("Маршрутизация приложений и сайтов");
+    app.center("Программы");
+    assert!(!app.labels.iter().any(|(s, _)| s == "Обновление подписок"));
+}
+
+#[test]
+fn journal_can_be_opened_and_closed_inside_analytics() {
+    let mut state = fixture(crate::now());
+    let mut app = Preview::default();
+    let data = Value::Null;
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(32., 279.));
+    assert!(app.ui.analytics_open());
+    app.center("Скорость");
+    app.click_label(&state, "Журнал");
+    app.center("Событий пока нет.");
+    state["logs"] = json!([{"time":crate::now(),"text":"Подписка обновлена"}]);
+    app.frame(&state, &data, vec![], None);
+    app.center("Подписка обновлена");
+    app.click_label(&state, "Журнал");
+    assert!(!app.labels.iter().any(|(s, _)| s == "Подписка обновлена"));
+    assert!(app.ui.analytics_open());
+    assert!(app.actions.is_empty());
 }
 
 fn exercise_protection(render: bool) {
@@ -505,7 +565,7 @@ fn exercise_site_rules(render: bool) {
         }
     };
     app.frame(&state, &data, vec![], None);
-    app.click(&state, &data, pos2(32., 189.));
+    app.click(&state, &data, pos2(32., 234.));
     app.click_label(&state, "Сайты");
     app.click_label(&state, "Добавить сайт");
     paste(&mut app, &state, "http://example.org/");
@@ -580,7 +640,7 @@ fn exercise_rule_groups(render: bool) {
     let data = Value::Null;
     let mut state = grouped_fixture();
     app.frame(&state, &data, vec![], None);
-    app.click(&state, &data, pos2(32., 189.));
+    app.click(&state, &data, pos2(32., 234.));
     let programs = app.center("Программы");
     assert!(programs.y < app.center("Папки").y && app.center("Папки").y < app.center("Сайты").y);
     let hidden = |app: &Preview, label: &str| {
@@ -658,7 +718,7 @@ fn empty_group_actions_open_the_expected_dialog_and_add_only_the_requested_rule(
         state["defaultRoute"] = json!("direct");
         let mut app = Preview::default();
         app.frame(&state, &data, vec![], None);
-        app.click(&state, &data, pos2(32., 189.));
+        app.click(&state, &data, pos2(32., 234.));
         app.click_label(&state, group);
         app.click_label(&state, button);
         if button == "Из процессов" {
@@ -700,7 +760,7 @@ fn short_window_reveals_site_actions_when_expanded() {
         ..Default::default()
     };
     app.frame(&state, &Value::Null, vec![], None);
-    app.click(&state, &Value::Null, pos2(32., 189.));
+    app.click(&state, &Value::Null, pos2(32., 234.));
     app.click_label(&state, "Сайты");
     for _ in 0..8 {
         app.frame(&state, &Value::Null, vec![], None);

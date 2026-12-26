@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 const HOUR: u64 = 3_600_000;
 const PERIOD: u64 = 2_000;
+const IDLE_WINDOW_MS: u64 = 5 * 60_000;
+const IDLE_BYTES_PER_SECOND: u64 = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Bytes {
@@ -213,6 +215,49 @@ pub struct Traffic {
 }
 
 impl Traffic {
+    /// At boot the service often starts before Windows has a gateway. Wait
+    /// for the first sample, but don't treat a counter API error as link loss.
+    pub fn waiting_for_network(&self) -> bool {
+        self.previous.as_ref().is_none_or(|previous| {
+            previous
+                .pc
+                .as_ref()
+                .is_some_and(|counters| counters.is_empty())
+        })
+    }
+
+    /// Require five minutes of observed quiet on the whole PC. A short
+    /// burst must not disappear into a five-minute average. Use the same
+    /// counters as the charts so direct applications are included too.
+    pub fn idle_for_refresh(&self, now: u64, after: u64) -> bool {
+        let mut history = self.samples.iter().rev();
+        let Some(mut end) = history.next() else {
+            return false;
+        };
+        let latest = end.time;
+        if latest <= after || now < latest || now - latest >= 2 * PERIOD {
+            return false;
+        }
+        for start in history {
+            let elapsed = end.time.saturating_sub(start.time);
+            let Some(bytes) = end.pc else {
+                return false;
+            };
+            if elapsed == 0
+                || elapsed >= 2 * PERIOD
+                || bytes.down.saturating_add(bytes.up).saturating_mul(1000)
+                    > IDLE_BYTES_PER_SECOND * elapsed
+            {
+                return false;
+            }
+            if latest - start.time >= IDLE_WINDOW_MS {
+                return true;
+            }
+            end = start;
+        }
+        false
+    }
+
     pub fn mark(&mut self, name: Option<String>) {
         let now = crate::now();
         self.events
@@ -259,7 +304,8 @@ impl Traffic {
             let continuous = elapsed > 0 && elapsed < PERIOD * 3;
             let current_pc = pc.as_ref().zip(last.pc.as_ref());
             if let Some((new, old)) = current_pc {
-                if continuous && !new.is_empty() {
+                // difference rejects new IDs. Check for removals as well.
+                if continuous && !new.is_empty() && new.len() == old.len() {
                     sample.pc = difference(new, old, false);
                 }
             }
@@ -349,6 +395,66 @@ mod tests {
     }
     fn totals(down: u64, up: u64) -> V {
         json!({"downloadTotal":down,"uploadTotal":up})
+    }
+
+    #[test]
+    fn startup_waits_for_a_gateway_but_not_for_idle() {
+        let mut history = Traffic::default();
+        assert!(history.waiting_for_network());
+        history.record(0, Some(BTreeMap::new()), Strategy::Off, None, 0, None);
+        assert!(history.waiting_for_network());
+        history.record(PERIOD, nic(1, 123, 321), Strategy::Off, None, 0, None);
+        assert!(!history.waiting_for_network());
+        assert!(!history.idle_for_refresh(PERIOD, 0));
+    }
+
+    #[test]
+    fn refresh_requires_a_full_quiet_window_after_each_burst() {
+        let mut history = Traffic::default();
+        assert!(!history.idle_for_refresh(0, 0));
+        // Exactly 4 KiB/s combined, with a one-byte excess in one interval.
+        let burst = IDLE_WINDOW_MS + PERIOD;
+        for step in 0..=burst / PERIOD + IDLE_WINDOW_MS / PERIOD {
+            let t = step * PERIOD;
+            let down = step * 4096;
+            let up = down + u64::from(t >= burst);
+            history.record(t, nic(1, down, up), Strategy::Off, None, 0, None);
+            assert_eq!(
+                history.idle_for_refresh(t, 0),
+                t == IDLE_WINDOW_MS || t == burst + IDLE_WINDOW_MS
+            );
+        }
+        let end = burst + IDLE_WINDOW_MS;
+        assert!(history.idle_for_refresh(end, end - 1));
+        assert!(!history.idle_for_refresh(end, end));
+        assert!(!history.idle_for_refresh(end - 1, 0));
+        assert!(!history.idle_for_refresh(end + 2 * PERIOD, 0));
+    }
+
+    #[test]
+    fn gaps_missing_counters_and_adapter_changes_reset_network_idle() {
+        let both = Some(BTreeMap::from([
+            (1, Bytes { down: 10, up: 20 }),
+            (2, Bytes::default()),
+        ]));
+        for (next, offset) in [
+            (None, PERIOD),
+            (Some(BTreeMap::new()), PERIOD),
+            (nic(1, 10, 20), PERIOD),
+            (nic(3, 10, 20), PERIOD),
+            (both.clone(), 2 * PERIOD),
+            (both.clone(), HOUR),
+            (both.clone(), 0),
+        ] {
+            let mut history = Traffic::default();
+            for step in 0..=IDLE_WINDOW_MS / PERIOD {
+                history.record(step * PERIOD, both.clone(), Strategy::Off, None, 0, None);
+            }
+            assert!(history.idle_for_refresh(IDLE_WINDOW_MS, 0));
+            let t = IDLE_WINDOW_MS + offset;
+            history.record(t, next, Strategy::Off, None, 0, None);
+            assert!(!history.idle_for_refresh(t, 0));
+        }
     }
 
     #[test]

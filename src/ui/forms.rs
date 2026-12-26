@@ -534,7 +534,7 @@ impl Ui {
         if enable {
             if !has_vpn_route(state) {
                 let reason = if state["mode"] == "direct" {
-                    "В режиме «Всё напрямую» нет трафика для защиты. Выберите «По правилам» или «Всё через VPN» в настройках маршрутизации."
+                    "В режиме «Всё напрямую» нет трафика для защиты. Выберите «По правилам» или «Всё через VPN» на вкладке «Маршрутизация»."
                 } else {
                     "Сначала добавьте правило «Через VPN» для сайта, приложения или папки либо направьте через VPN остальной трафик."
                 };
@@ -613,7 +613,42 @@ impl Ui {
                     }
                     ui.ctx().request_repaint();
                 }
-                subhead(ui, "Маршрутизация приложений и сайтов", t);
+                subhead(ui, "Обновление подписок", t);
+                let row = block(ui, 54., t);
+                left(
+                    ui.painter(),
+                    row.left_center() + vec2(13., 0.),
+                    "Интервал",
+                    14.,
+                    t.text,
+                );
+                let hours = refresh_hours(state);
+                let current = REFRESH_HOURS
+                    .iter()
+                    .position(|&n| n == hours)
+                    .unwrap_or_default();
+                let control =
+                    Rect::from_center_size(row.right_center() - vec2(119., 0.), vec2(212., 34.));
+                let next = segments(ui, control, &["1 ч", "2 ч", "6 ч", "24 ч"], current, t);
+                if next != current && !self.pending {
+                    self.pending = true;
+                    send("refreshHours", json!(REFRESH_HOURS[next]));
+                }
+                paragraph(ui, "При запуске Windows и SimpleVPN подписки обновляются сразу. По расписанию — только если за последние 5 минут суммарная скорость приёма и отдачи на ПК не превышала 4 КиБ/с.", t.muted);
+                subhead(ui, "Способ подключения", t);
+                if state["killSwitch"] == true {
+                    paragraph(ui, "Kill Switch требует TUN и отключает локальный DNS. При остановке службы могут временно прерваться и прямые подключения.", t.muted);
+                } else {
+                    paragraph(ui, "В меню справа можно включить прокси Windows, TUN или оба сразу. Прокси используют только совместимые приложения. TUN охватывает и остальные.", t.muted);
+                    paragraph(ui, "При автозапуске прокси включается после входа в Windows. Локальный DNS отправляет запросы вне VPN.", t.muted);
+                }
+                paragraph(
+                    ui,
+                    "При изменении сетевых настроек подключение перезапустится.",
+                    t.muted,
+                );
+            }
+            "route" => {
                 let policy = block(ui, 50., t);
                 left(
                     ui.painter(),
@@ -675,71 +710,6 @@ impl Ui {
                     }
                 } else {
                     paragraph(ui, "Чтобы настроить сайты, приложения и папки, выберите «По правилам». Сохранённые правила сейчас не действуют.", t.muted);
-                }
-                subhead(ui, "Способ подключения", t);
-                if state["killSwitch"] == true {
-                    paragraph(ui, "Kill Switch требует TUN и отключает локальный DNS. При остановке службы могут временно прерваться и прямые подключения.", t.muted);
-                } else {
-                    paragraph(ui, "В меню справа можно включить прокси Windows, TUN или оба сразу. Прокси используют только совместимые приложения. TUN охватывает и остальные.", t.muted);
-                    paragraph(ui, "При автозапуске прокси включается после входа в Windows. Локальный DNS отправляет запросы вне VPN.", t.muted);
-                }
-                paragraph(
-                    ui,
-                    "При изменении сетевых настроек подключение перезапустится.",
-                    t.muted,
-                );
-            }
-            "auto" => {
-                paragraph(ui,"Включите «Авто» рядом с тестом пинга. SimpleVPN выберет доступный сервер с наименьшей задержкой при загрузке Windows. Прокси включится после входа в систему.",t.muted);
-                subhead(ui, "Доступные серверы", t);
-                paragraph(ui,"Автоматизация выбирает зарубежные серверы по названию и адресу узла. Россия, Казахстан, «Обход LTE» и узлы с неизвестной локацией исключены. Фактический выходной IP не проверяется.",t.muted);
-                let r = block(ui, 50., t);
-                left(
-                    ui.painter(),
-                    r.left_center() + vec2(13., 0.),
-                    "Доступно для автовыбора",
-                    14.,
-                    t.text,
-                );
-                let total = all(state).count();
-                let allowed = all(state).filter(|v| v["eligible"] == true).count();
-                label(
-                    ui.painter(),
-                    r.right_center() - vec2(14., 0.),
-                    Align2::RIGHT_CENTER,
-                    &format!("{allowed} из {total}"),
-                    14.,
-                    t.text,
-                );
-                subhead(ui, "Смена сервера", t);
-                paragraph(ui,"Если сервер не отвечает, SimpleVPN ждёт секунду и проверяет, вернулся ли трафик через VPN. При необходимости проверяет связь через два сайта. Только после подтверждения обрыва выбирает самый быстрый резервный сервер. Плановая проверка проходит раз в 5 минут.",t.muted);
-                subhead(ui, "Уведомления", t);
-                paragraph(ui,"При входе в Windows SimpleVPN запустится в трее. При обрыве и восстановлении соединения появятся сообщения справа внизу. Если закрыть значок через меню в трее, уведомления прекратятся до следующего запуска.", t.muted);
-                paragraph(ui,"Отключение кнопкой питания приостанавливает подключение до следующего ручного запуска VPN или перезагрузки ПК.",t.muted);
-            }
-            "logs" => {
-                let logs = list(&state["logs"]);
-                if logs.is_empty() {
-                    paragraph(ui, "Событий пока нет.", t.muted);
-                }
-                for item in logs {
-                    let g = ui.painter().layout(
-                        s(&item["text"]).to_owned(),
-                        FontId::proportional(13.),
-                        t.text,
-                        ui.available_width() - 70.,
-                    );
-                    let r = band(ui, g.size().y + 18.);
-                    left(
-                        ui.painter(),
-                        r.min + vec2(0., 17.),
-                        &date(ms(&item["time"]), "%H:%M:%S"),
-                        11.,
-                        t.muted,
-                    );
-                    ui.painter().galley(r.min + vec2(70., 9.), g, t.text);
-                    ui.painter()
-                        .hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1., t.line));
                 }
             }
             _ => {
@@ -967,7 +937,6 @@ impl Ui {
                 "menu"=>{
                     if full(ui,if self.sorted{"Исходный порядок"}else{"Сортировать по задержке"},"","menu",t){self.sorted=!self.sorted;close=true;}
                     if full(ui,"Добавить сервер","","menu",t){self.open("add");}
-                    if full(ui,"Автоматизация","","menu",t){self.page="auto";close=true;}
                 }
                 "add"=>{
                     paragraph(ui,"HTTPS-ссылка на подписку, список серверов или профиль VLESS, VMess, Trojan, Shadowsocks, Hysteria 2.",t.muted);

@@ -1,5 +1,6 @@
 //! Single owner of the persisted 0.1.2 profile store. Mutations are serialized,
 //! but the UI can always poll a snapshot while a probe or import is running.
+mod refresh;
 use crate::{
     channel,
     config::{servers, sorted_rules, Connection},
@@ -22,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+pub(crate) const REFRESH_HOURS: [u64; 4] = [1, 2, 6, 24];
 type R<T> = Result<T, String>;
 fn text(v: &V) -> &str {
     v.as_str().unwrap_or_default()
@@ -82,6 +84,7 @@ fn public(cfg: &V) -> V {
         "connection":cfg.get("connection").and_then(V::as_str).unwrap_or("tun"),
         "tunStack":cfg.get("tunStack").and_then(V::as_str).unwrap_or("auto"),
         "localDns":cfg["localDns"]==true,
+        "refreshHours":refresh::hours(&cfg["refreshHours"]).unwrap_or(1),
         "auto": cfg["auto"], "mode": cfg["mode"], "selectedId": cfg["selectedId"]
     })
 }
@@ -178,6 +181,7 @@ struct Live {
     monitor: Arc<Monitor>,
 }
 struct Inner {
+    refresh: refresh::Schedule,
     protection: Protection,
     cfg: V,
     visible: V,
@@ -395,6 +399,7 @@ impl Service {
             obj.remove("killSwitch");
         }
         let mut i = Inner {
+            refresh: refresh::Schedule::default(),
             protection: Protection::default(),
             visible: public(&cfg),
             cfg,
@@ -780,6 +785,10 @@ impl Service {
         Ok(())
     }
     pub fn command(self: &Arc<Self>, cmd: &str, data: V) -> R<V> {
+        if cmd == "appStarted" {
+            self.inner.lock().unwrap().queue_startup();
+            return Ok(V::Null);
+        }
         if cmd == "proxy" {
             return Ok(self.inner.lock().unwrap().proxy(&data));
         }
@@ -878,6 +887,11 @@ impl Service {
                 cfg["selectedId"] = data;
                 self.commit(cfg, false, wanted)?;
             }
+            "refreshHours" => {
+                let hours = refresh::hours(&data).ok_or("Недопустимый интервал обновления.")?;
+                cfg["refreshHours"] = json!(hours);
+                self.commit(cfg, false, wanted)?;
+            }
             "options" => {
                 if !matches!(text(&data["mode"]), "mixed" | "vpn" | "direct")
                     || !matches!(text(&data["defaultRoute"]), "vpn" | "direct")
@@ -944,7 +958,6 @@ impl Service {
                     .log(&format!("Добавлено серверов · {n}"));
             }
             "delete" | "refresh" => {
-                let selected = cfg["selectedId"].clone();
                 let gs = cfg["groups"].as_array_mut().unwrap();
                 let pos = gs
                     .iter()
@@ -953,7 +966,9 @@ impl Service {
                 if cmd == "delete" {
                     gs.remove(pos);
                     self.commit(cfg, true, wanted)?;
-                    self.inner.lock().unwrap().log("Группа удалена")
+                    let mut i = self.inner.lock().unwrap();
+                    i.refresh.clear(id);
+                    i.log("Группа удалена")
                 } else {
                     let old = &gs[pos];
                     let url = text(&old["url"]);
@@ -961,12 +976,7 @@ impl Service {
                         return Err("У группы нет ссылки подписки.".into());
                     }
                     let fresh = group(url, old)?;
-                    let changed = routing_changed(old, &fresh);
-                    let selected = refreshed_selection(old, &fresh, &selected);
-                    gs[pos] = fresh;
-                    cfg["selectedId"] = selected;
-                    self.commit(cfg, changed, wanted)?;
-                    self.inner.lock().unwrap().log("Подписка обновлена")
+                    self.apply_refresh(cfg, pos, fresh, wanted)?;
                 }
             }
             _ => return Err("Неизвестная команда.".into()),
@@ -981,6 +991,7 @@ impl Service {
         });
         {
             let mut i = self.inner.lock().unwrap();
+            i.queue_startup();
             if i.cfg["auto"] == true && !list(&i.cfg["groups"]).is_empty() {
                 self.run(&mut i)
             }
@@ -996,43 +1007,7 @@ impl Service {
             thread::sleep(Duration::from_secs(2));
         });
         let svc = self.clone();
-        thread::spawn(move || {
-            let mut attempts = HashMap::<String, u64>::new();
-            loop {
-                thread::sleep(Duration::from_secs(60));
-                if svc.commands.try_lock().is_err() {
-                    continue;
-                }
-                let due = {
-                    let i = svc.inner.lock().unwrap();
-                    if matches!(
-                        text(&i.state()["phase"]),
-                        "testing" | "starting" | "switching"
-                    ) {
-                        continue;
-                    }
-                    list(&i.cfg["groups"])
-                        .iter()
-                        .find(|g| {
-                            !text(&g["url"]).is_empty()
-                                && now().saturating_sub(g["updated"].as_u64().unwrap_or_default())
-                                    >= 3600000
-                                && now().saturating_sub(*attempts.get(text(&g["id"])).unwrap_or(&0))
-                                    >= 300000
-                        })
-                        .map(|g| text(&g["id"]).to_owned())
-                };
-                if let Some(id) = due {
-                    attempts.insert(id.clone(), now());
-                    if svc.command("refresh", json!(id)).is_err() {
-                        svc.inner
-                            .lock()
-                            .unwrap()
-                            .log("Не удалось обновить подписку")
-                    }
-                }
-            }
-        });
+        thread::spawn(move || svc.run_refresh_worker());
     }
     // The standby router has no functional exit or subscription secrets.
     // It owns its own temporary WFP lease, never shared with a live session.
