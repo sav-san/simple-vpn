@@ -93,6 +93,8 @@ struct Preview {
     ui: crate::ui::Ui,
     textures: HashMap<TextureId, ColorImage>,
     time: f64,
+    size: Option<(u32, u32)>,
+    labels: Vec<(String, Pos2)>,
     actions: Vec<String>,
     options: Vec<Value>,
     protection_requests: Vec<Value>,
@@ -100,7 +102,8 @@ struct Preview {
 
 impl Preview {
     fn frame(&mut self, state: &Value, data: &Value, events: Vec<Event>, name: Option<&str>) {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH as f32, HEIGHT as f32));
+        let (width, height) = self.size.unwrap_or((WIDTH, HEIGHT));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
         self.time += 0.1;
         let input = RawInput {
             screen_rect: Some(screen),
@@ -118,6 +121,19 @@ impl Preview {
                 self.actions.push(cmd.to_string())
             });
         });
+        self.labels = output
+            .shapes
+            .iter()
+            .filter_map(|item| {
+                let egui::Shape::Text(text) = &item.shape else {
+                    return None;
+                };
+                let center = text.pos + text.galley.size() * 0.5;
+                item.clip_rect
+                    .contains(center)
+                    .then(|| (text.galley.text().to_owned(), center))
+            })
+            .collect();
         for (id, delta) in output.textures_delta.set {
             let size = delta.image.size();
             let patch = match delta.image {
@@ -139,7 +155,7 @@ impl Preview {
             }
         }
         if let Some(name) = name {
-            let mut canvas = RgbImage::new(WIDTH, HEIGHT);
+            let mut canvas = RgbImage::new(width, height);
             let meshes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
             assert!(!meshes.is_empty());
             for item in meshes {
@@ -173,6 +189,16 @@ impl Preview {
         }
     }
 
+    fn center(&self, label: &str) -> Pos2 {
+        self.labels
+            .iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, pos)| *pos)
+            .unwrap_or_else(|| panic!("Missing {label:?} in {:?}", self.labels))
+    }
+    fn click_label(&mut self, state: &Value, label: &str) {
+        self.click(state, &Value::Null, self.center(label));
+    }
     fn change_option(
         &mut self,
         state: &mut Value,
@@ -300,7 +326,8 @@ fn preview() {
     app.click(&state, &data, pos2(777., 231.));
     assert_eq!(app.actions.last().unwrap(), "connect");
     app.click(&state, &data, pos2(32., 189.));
-    app.click(&state, &data, pos2(298., 393.));
+    app.click_label(&state, "Программы");
+    app.click_label(&state, "Из процессов");
     assert_eq!(app.actions.last().unwrap(), "processes");
     app.ui.receive(
         "processes",
@@ -463,7 +490,7 @@ fn exercise_site_rules(render: bool) {
     state["defaultRoute"] = json!("direct");
     let mut app = Preview::default();
     let data = Value::Null;
-    let site_button = pos2(464., 390.);
+
     let submit = |app: &Preview| {
         let modal = app
             .ctx
@@ -479,7 +506,8 @@ fn exercise_site_rules(render: bool) {
     };
     app.frame(&state, &data, vec![], None);
     app.click(&state, &data, pos2(32., 189.));
-    app.click(&state, &data, site_button);
+    app.click_label(&state, "Сайты");
+    app.click_label(&state, "Добавить сайт");
     paste(&mut app, &state, "http://example.org/");
     app.click(&state, &data, submit(&app));
     assert!(app.options.is_empty(), "invalid URL must stay local");
@@ -492,19 +520,20 @@ fn exercise_site_rules(render: bool) {
     app.frame(&state, &data, vec![], render.then_some("-SiteRules"));
 
     // Changing direction keeps the group intact, removing it preserves the app.
-    app.click(&state, &data, pos2(434., 443.));
+    let row_y = app.center("YouTube · 8 доменов").y;
+    app.click(&state, &data, pos2(434., row_y));
     let mut rules = state["rules"].clone();
     rules[0]["action"] = json!("direct");
-    app.change_option(&mut state, &data, pos2(423., 511.), "rules", rules);
+    app.change_option(&mut state, &data, pos2(423., row_y + 68.), "rules", rules);
     app.change_option(
         &mut state,
         &data,
-        pos2(484., 443.),
+        pos2(484., row_y),
         "rules",
         json!([folder]),
     );
     state["defaultRoute"] = json!("vpn");
-    app.click(&state, &data, site_button);
+    app.click_label(&state, "Добавить сайт");
     paste(&mut app, &state, "https://www.youtube.com/watch?v=private");
     let single = json!({"kind":"site","path":"https://www.youtube.com","action":"direct"});
     app.change_option(
@@ -525,4 +554,162 @@ fn website_dialog_validates_and_sends_only_domains() {
 #[ignore = "software rasterization of website rules and the Add Site dialog"]
 fn website_preview() {
     exercise_site_rules(true);
+}
+
+fn grouped_fixture() -> Value {
+    let mut state = fixture(crate::now());
+    state["connection"] = json!("both");
+    state["killSwitch"] = json!(true);
+    state["killReady"] = json!(true);
+    state["defaultRoute"] = json!("direct");
+    // Match the service order, which differs from the display order.
+    state["rules"] = json!([
+        {"kind":"site","path":"https://chatgpt.com","action":"vpn"},
+        {"kind":"site","path":"https://youtube.com","action":"vpn","youtube":true},
+        {"kind":"file","path":r"C:\Apps\Telegram Desktop\Telegram.exe","action":"vpn"},
+        {"kind":"folder","path":r"C:\Apps\Discord","action":"vpn"}
+    ]);
+    state
+}
+
+fn exercise_rule_groups(render: bool) {
+    let mut app = Preview {
+        size: Some((1013, 1010)),
+        ..Default::default()
+    };
+    let data = Value::Null;
+    let mut state = grouped_fixture();
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(32., 189.));
+    let programs = app.center("Программы");
+    assert!(programs.y < app.center("Папки").y && app.center("Папки").y < app.center("Сайты").y);
+    let hidden = |app: &Preview, label: &str| {
+        assert!(!app.labels.iter().any(|(s, _)| s == label), "{label}")
+    };
+    for name in [
+        "Telegram.exe",
+        "Discord",
+        "chatgpt.com",
+        "Файл .exe",
+        "Из процессов",
+        "Добавить папку",
+        "Добавить сайт",
+    ] {
+        hidden(&app, name);
+    }
+    app.click_label(&state, "Программы");
+    assert!(app.center("Telegram.exe").y < app.center("Файл .exe").y);
+    assert!(app.center("Из процессов").y < app.center("Папки").y);
+    hidden(&app, "Добавить сайт");
+    hidden(&app, "Добавить папку");
+    app.click_label(&state, "Папки");
+    assert!(app.center("Discord").y < app.center("Добавить папку").y);
+    app.click_label(&state, "Сайты");
+    assert!(app.center("Добавить папку").y < app.center("Сайты").y);
+    assert!(app.center("chatgpt.com").y < app.center("YouTube · 8 доменов").y);
+    assert!(app.center("YouTube · 8 доменов").y < app.center("Добавить сайт").y);
+    app.frame(&state, &data, vec![], render.then_some("-GroupedRules"));
+    app.click_label(&state, "Папки");
+    hidden(&app, "Discord");
+    hidden(&app, "Добавить папку");
+    assert!(app.center("Из процессов").y < app.center("Сайты").y);
+    assert!(app.center("Добавить сайт").y > app.center("Сайты").y);
+    assert!(
+        app.actions.is_empty(),
+        "expanding sections must not change service state"
+    );
+    // The first visible entry is index 2, the second section is hidden.
+    let y = app.center("Telegram.exe").y;
+    app.click(&state, &data, pos2(425., y));
+    let mut next = state["rules"].clone();
+    next[2]["action"] = json!("direct");
+    app.change_option(&mut state, &data, pos2(425., y + 68.), "rules", next);
+    let y = app.center("chatgpt.com").y;
+    let mut next = state["rules"].clone();
+    next.as_array_mut().unwrap().remove(0);
+    app.change_option(&mut state, &data, pos2(484., y), "rules", next);
+    hidden(&app, "chatgpt.com");
+    app.center("Telegram.exe");
+    app.center("YouTube · 8 доменов");
+    hidden(&app, "Discord");
+}
+
+#[test]
+fn rule_groups_are_independent_and_edit_by_original_index() {
+    exercise_rule_groups(false);
+}
+
+#[test]
+#[ignore = "software rasterization of grouped rules"]
+fn grouped_rules_preview() {
+    exercise_rule_groups(true);
+}
+
+#[test]
+fn empty_group_actions_open_the_expected_dialog_and_add_only_the_requested_rule() {
+    for (group, button, kind, path) in [
+        ("Программы", "Файл .exe", "file", r"C:\Tools\Chat.exe"),
+        ("Программы", "Из процессов", "file", r"C:\Tools\Mail.exe"),
+        ("Папки", "Добавить папку", "folder", r"C:\Tools\Music"),
+    ] {
+        let data = Value::Null;
+        let mut state = fixture(crate::now());
+        state["rules"] = json!([]);
+        state["defaultRoute"] = json!("direct");
+        let mut app = Preview::default();
+        app.frame(&state, &data, vec![], None);
+        app.click(&state, &data, pos2(32., 189.));
+        app.click_label(&state, group);
+        app.click_label(&state, button);
+        if button == "Из процессов" {
+            assert_eq!(app.actions, ["processes"]);
+            app.ui.receive(
+                "processes",
+                json!([{"name":"Mail.exe","pid":2114,"path":path}]),
+            );
+            for _ in 0..3 {
+                app.frame(&state, &data, vec![], None);
+            }
+            app.click_label(&state, "Mail.exe");
+        } else {
+            app.click_label(&state, "Обзор");
+            assert_eq!(app.actions, ["pickPath"]);
+            app.ui.receive("pickPath", json!(path));
+        }
+        for _ in 0..3 {
+            app.frame(&state, &data, vec![], None);
+        }
+        let submit = app.center("Добавить");
+        app.change_option(
+            &mut state,
+            &data,
+            submit,
+            "rules",
+            json!([{"kind":kind,"path":path,"action":"vpn"}]),
+        );
+        app.center(button);
+        app.center(path.rsplit('\\').next().unwrap());
+    }
+}
+
+#[test]
+fn short_window_reveals_site_actions_when_expanded() {
+    let state = grouped_fixture();
+    let mut app = Preview {
+        size: Some((880, 570)),
+        ..Default::default()
+    };
+    app.frame(&state, &Value::Null, vec![], None);
+    app.click(&state, &Value::Null, pos2(32., 189.));
+    app.click_label(&state, "Сайты");
+    for _ in 0..8 {
+        app.frame(&state, &Value::Null, vec![], None);
+    }
+    assert!(app.center("Сайты").y > 94.);
+    assert!(app.center("Добавить сайт").y + 18. < 554.);
+    app.click_label(&state, "Добавить сайт");
+    assert!(app
+        .ctx
+        .memory(|m| m.area_rect(egui::Id::new(("modal", "site"))))
+        .is_some());
 }

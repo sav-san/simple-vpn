@@ -11,6 +11,7 @@ mod dial;
 mod forms;
 mod icons;
 mod protection;
+mod rules;
 use icons::icon;
 use protection::Protection;
 type SendAction<'a> = dyn FnMut(&str, V) + 'a;
@@ -204,6 +205,7 @@ pub struct Ui {
     sorted: bool,
     query: String,
     folded: HashSet<String>,
+    rule_groups: rules::Groups,
     dialog: &'static str,
     target: String,
     editor: String,
@@ -306,6 +308,14 @@ impl Ui {
                 );
                 self.logo =
                     Some(ctx.load_texture("SimpleVPN", image, egui::TextureOptions::LINEAR));
+            }
+            #[cfg(windows)]
+            if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+                self.rule_groups = rules::Groups::load(
+                    std::path::PathBuf::from(dir)
+                        .join("SimpleVPN")
+                        .join("rule-groups.json"),
+                );
             }
             self.light = theme_path()
                 .and_then(|path| std::fs::read(path).ok())

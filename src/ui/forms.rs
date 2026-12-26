@@ -251,7 +251,7 @@ pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -
     next
 }
 
-fn choose(
+pub(super) fn choose(
     ui: &mut egui::Ui,
     r: Rect,
     value: &str,
@@ -572,7 +572,13 @@ impl Ui {
         cancel
     }
 
-    fn edit_routing(&mut self, state: &V, key: &str, value: V, send: &mut SendAction<'_>) {
+    pub(super) fn edit_routing(
+        &mut self,
+        state: &V,
+        key: &str,
+        value: V,
+        send: &mut SendAction<'_>,
+    ) {
         let options = settings(state, key, value);
         if state["killSwitch"] == true && !has_vpn_route(&options) {
             self.notify("Для Kill Switch нужен хотя бы один маршрут «Через VPN». Сначала добавьте другое правило VPN или измените маршрут для остального трафика.");
@@ -652,122 +658,8 @@ impl Ui {
                     ) {
                         self.edit_routing(state, "defaultRoute", json!(route), send);
                     }
-                    let buttons = band(ui, 35.);
-                    let compact = buttons.width() < 404.;
-                    let width = (buttons.width() - 3. * 8. - 28.) / 4.;
-                    let mut x = buttons.left();
-                    for (cmd, text, glyph) in [
-                        ("file", if compact { "Файл" } else { "Файл .exe" }, "file"),
-                        (
-                            "processes",
-                            if compact {
-                                "Процессы"
-                            } else {
-                                "Из процессов"
-                            },
-                            "process",
-                        ),
-                        ("folder", "Папка", "folder"),
-                        ("site", "Сайт", "servers"),
-                    ] {
-                        let w = if cmd == "processes" {
-                            width + 28.
-                        } else {
-                            width
-                        };
-                        let rect = bounds(x, buttons.top(), w, 35.);
-                        x += w + 8.;
-                        if button(ui, rect, text, glyph, "", t) {
-                            self.open(cmd);
-                            self.route = if state["defaultRoute"] == "vpn" {
-                                "direct"
-                            } else {
-                                "vpn"
-                            }
-                            .to_owned();
-                            if cmd == "processes" {
-                                self.processes = V::Null;
-                                send("processes", V::Null);
-                            }
-                        }
-                    }
-                    ui.add_space(11.);
+                    self.routing_groups(ui, state, t, send);
                     let rules = list(&state["rules"]);
-                    for (i, rule) in rules.iter().enumerate() {
-                        let r = block(ui, 72., t);
-                        let path = s(&rule["path"]);
-                        let site = rule["kind"] == "site";
-                        let bundle = site && rule["youtube"] == true;
-                        let group_title;
-                        let (title, detail) = if bundle {
-                            group_title = format!("YouTube · {} доменов", YOUTUBE_DOMAINS.len());
-                            (
-                                group_title.as_str(),
-                                "youtube.com · видео, обложки и короткие ссылки",
-                            )
-                        } else if site {
-                            (
-                                path.strip_prefix("https://").unwrap_or(path),
-                                "Сайт и все его поддомены",
-                            )
-                        } else {
-                            (
-                                path.trim_end_matches('\\')
-                                    .rsplit('\\')
-                                    .next()
-                                    .unwrap_or(path),
-                                path,
-                            )
-                        };
-                        let mut title_r =
-                            bounds(r.left() + 13., r.top() + 9., r.width() - 199., 28.);
-                        if site {
-                            icon(
-                                ui.painter(),
-                                "servers",
-                                title_r.left_center() + vec2(8., 0.),
-                                16.,
-                                t.muted,
-                            );
-                            title_r.min.x += 24.;
-                        }
-                        limited(ui.painter(), title_r, title, 14., t.text);
-                        let path_r = bounds(r.left() + 13., r.top() + 42., r.width() - 26., 20.);
-                        limited(ui.painter(), path_r, detail, 11., t.muted);
-                        let info = if site {
-                            Rect::from_min_max(r.min, r.right_bottom() - vec2(185., 0.))
-                        } else {
-                            path_r
-                        };
-                        let hover = ui.interact(info, ui.id().with(("path", i)), Sense::hover());
-                        if bundle {
-                            hover.on_hover_text(YOUTUBE_DOMAINS.join("\n"));
-                        } else {
-                            hover.on_hover_text(path);
-                        }
-                        if let Some(route) = choose(
-                            ui,
-                            bounds(r.right() - 175., r.top() + 8., 128., 32.),
-                            s(&rule["action"]),
-                            None,
-                            t,
-                        ) {
-                            let mut updated = rules.to_vec();
-                            updated[i]["action"] = json!(route);
-                            self.edit_routing(state, "rules", V::Array(updated), send);
-                        }
-                        if glyph_button(
-                            ui,
-                            bounds(r.right() - 40., r.top() + 8., 30., 32.),
-                            "close",
-                            "Удалить правило",
-                            t,
-                        ) {
-                            let mut updated = rules.to_vec();
-                            updated.remove(i);
-                            self.edit_routing(state, "rules", V::Array(updated), send);
-                        }
-                    }
                     if rules.iter().any(|r| r["kind"] == "site") {
                         paragraph(ui, "Сайт имеет приоритет над приложением. Для поддомена можно задать отдельное правило.", t.muted);
                         if state["killSwitch"] == true {
@@ -776,7 +668,7 @@ impl Ui {
                             paragraph(ui, "Для браузера рекомендуем «Смешанный» режим с прокси и TUN. Если домен не распознан, применяются правила приложений и маршрут для остального трафика.", t.muted);
                         }
                     } else {
-                        paragraph(ui, "Чтобы направить через VPN только выбранные сайты, укажите для остального трафика «Напрямую» и добавьте сайт с направлением «Через VPN».", t.muted);
+                        paragraph(ui, "Чтобы защитить только выбранные сайты, раскройте «Сайты», добавьте правило «Через VPN» и выберите «Напрямую» для остального трафика.", t.muted);
                     }
                     if rules.iter().any(|r| r["kind"] != "site") {
                         paragraph(ui, "Правило для файла важнее правила для папки. Для вложенных папок действует ближайшее к файлу правило.", t.muted);

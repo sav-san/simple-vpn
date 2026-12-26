@@ -1,0 +1,316 @@
+//! Grouping is local to the view. Keep the service's complete rule array and
+//! original indices, even when only one section is expanded.
+use super::{
+    forms::{button, choose},
+    Ui, *,
+};
+use crate::config::YOUTUBE_DOMAINS;
+use std::{collections::BTreeSet, path::PathBuf};
+
+struct Section {
+    kind: &'static str,
+    title: &'static str,
+    icon: &'static str,
+    actions: &'static [(&'static str, &'static str)],
+}
+
+const SECTIONS: &[Section] = &[
+    Section {
+        kind: "file",
+        title: "Программы",
+        icon: "application",
+        actions: &[("file", "Файл .exe"), ("processes", "Из процессов")],
+    },
+    Section {
+        kind: "folder",
+        title: "Папки",
+        icon: "folder",
+        actions: &[("folder", "Добавить папку")],
+    },
+    Section {
+        kind: "site",
+        title: "Сайты",
+        icon: "servers",
+        actions: &[("site", "Добавить сайт")],
+    },
+];
+
+#[derive(Default)]
+pub(super) struct Groups {
+    open: BTreeSet<&'static str>,
+    path: Option<PathBuf>,
+}
+
+impl Groups {
+    pub(super) fn load(path: PathBuf) -> Self {
+        let saved: V = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let open = SECTIONS
+            .iter()
+            .map(|section| section.kind)
+            .filter(|kind| list(&saved).iter().any(|key| key == *kind))
+            .collect();
+        Self {
+            open,
+            path: Some(path),
+        }
+    }
+
+    fn toggle(&mut self, kind: &'static str) -> Result<(), String> {
+        if !self.open.remove(kind) {
+            self.open.insert(kind);
+        }
+        if let Some(path) = &self.path {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            crate::channel::atomic(path, &json!(self.open))?;
+        }
+        Ok(())
+    }
+}
+
+impl Ui {
+    pub(super) fn routing_groups(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &V,
+        t: Theme,
+        send: &mut SendAction<'_>,
+    ) {
+        const ROW: f32 = 64.;
+        let rules = list(&state["rules"]);
+        for section in SECTIONS {
+            let entries = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| rule["kind"] == section.kind);
+            let count = entries.clone().count();
+            let header = band(ui, 48.);
+            let hit = ui
+                .interact(
+                    header,
+                    ui.id().with(("rule-group", section.kind)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if hit.clicked() && self.rule_groups.toggle(section.kind).is_err() {
+                self.notify("Не удалось сохранить состояние списков.");
+            }
+            let open = self.rule_groups.open.contains(section.kind);
+            let panel = if open {
+                header.union(band(ui, ROW * count as f32 + 54.))
+            } else {
+                header
+            };
+            if hit.clicked() && open {
+                // Reveal the actions if the group fits. For a long list keep
+                // its header and first entries in view instead of jumping to the end.
+                if panel.height() + 8. <= ui.clip_rect().height() {
+                    ui.scroll_to_rect(panel.expand2(vec2(0., 4.)), None);
+                } else {
+                    ui.scroll_to_rect(header, Some(Align::TOP));
+                }
+            }
+            let p = ui.painter();
+            p.rect_filled(panel, 8, t.row);
+            if hit.hovered() || hit.has_focus() {
+                p.rect_filled(header, 8, t.hover);
+            }
+            outline(p, panel, 8, if hit.has_focus() { t.edge } else { t.line });
+            let col = if open || hit.hovered() {
+                t.text
+            } else {
+                t.muted
+            };
+            icon(
+                p,
+                section.icon,
+                header.left_center() + vec2(23., 0.),
+                20.,
+                col,
+            );
+            let name = p.text(
+                header.left_center() + vec2(43., 0.),
+                Align2::LEFT_CENTER,
+                section.title,
+                FontId::proportional(14.5),
+                t.text,
+            );
+            let count = count.to_string();
+            let badge = bounds(
+                name.right() + 9.,
+                header.center().y - 10.,
+                15. + 7. * count.len() as f32,
+                20.,
+            );
+            p.rect_filled(badge, 10, t.line);
+            label(
+                p,
+                badge.center(),
+                Align2::CENTER_CENTER,
+                &count,
+                12.,
+                t.muted,
+            );
+            icon(
+                p,
+                if open { "down" } else { "next" },
+                header.right_center() - vec2(24., 0.),
+                18.,
+                col,
+            );
+            ui.add_space(8.);
+            if !open {
+                continue;
+            }
+
+            let mut top = header.bottom();
+            for (index, rule) in entries {
+                let row = bounds(panel.left(), top, panel.width(), ROW);
+                top += ROW;
+                if !ui.is_rect_visible(row) {
+                    continue;
+                }
+                let mut child = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("rule", section.kind, s(&rule["path"])))
+                        .max_rect(row),
+                );
+                self.rule_row(&mut child, state, index, t, send);
+            }
+            let area = bounds(panel.left() + 12., top + 7., panel.width() - 24., 36.);
+            let mut footer = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("add-rule", section.kind))
+                    .max_rect(area),
+            );
+            let n = section.actions.len() as f32;
+            let width = (area.width() + 8.) / n - 8.;
+            for (i, &(command, title)) in section.actions.iter().enumerate() {
+                let rect = bounds(
+                    area.left() + i as f32 * (width + 8.),
+                    area.top(),
+                    width,
+                    area.height(),
+                );
+                if button(&mut footer, rect, title, "plus", "", t) {
+                    self.open(command);
+                    self.route = if state["defaultRoute"] == "vpn" {
+                        "direct"
+                    } else {
+                        "vpn"
+                    }
+                    .to_owned();
+                    if command == "processes" {
+                        self.processes = V::Null;
+                        send("processes", V::Null);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rule_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &V,
+        index: usize,
+        t: Theme,
+        send: &mut SendAction<'_>,
+    ) {
+        let rules = list(&state["rules"]);
+        let rule = &rules[index];
+        let r = ui.max_rect();
+        let path = s(&rule["path"]);
+        let site = rule["kind"] == "site";
+        let bundle = site && rule["youtube"] == true;
+        let group_title;
+        let (title, detail) = if bundle {
+            group_title = format!("YouTube · {} доменов", YOUTUBE_DOMAINS.len());
+            (
+                group_title.as_str(),
+                "youtube.com · видео, обложки и короткие ссылки",
+            )
+        } else if site {
+            (
+                path.strip_prefix("https://").unwrap_or(path),
+                "Сайт и все его поддомены",
+            )
+        } else {
+            (
+                path.trim_end_matches(['\\', '/'])
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(path),
+                path,
+            )
+        };
+        let p = ui.painter();
+        p.hline(
+            r.left() + 13. ..=r.right() - 13.,
+            r.top(),
+            Stroke::new(1., t.line),
+        );
+        let x = r.left() + if r.width() < 390. { 26. } else { 43. };
+        let title_rect = bounds(x, r.top() + 7., r.right() - x - 184., 28.);
+        let detail_rect = bounds(x, r.top() + 37., r.right() - x - 14., 19.);
+        limited(p, title_rect, title, 14., t.text);
+        limited(p, detail_rect, detail, 11.5, t.muted);
+        for (i, area) in [title_rect, detail_rect].into_iter().enumerate() {
+            let hover = ui.interact(area, ui.id().with(("info", i)), Sense::hover());
+            if bundle {
+                hover.on_hover_text(YOUTUBE_DOMAINS.join("\n"));
+            } else {
+                hover.on_hover_text(path);
+            }
+        }
+        if let Some(route) = choose(
+            ui,
+            bounds(r.right() - 175., r.top() + 6., 128., 32.),
+            s(&rule["action"]),
+            None,
+            t,
+        ) {
+            let mut updated = rules.to_vec();
+            updated[index]["action"] = json!(route);
+            self.edit_routing(state, "rules", V::Array(updated), send);
+        }
+        if glyph_button(
+            ui,
+            bounds(r.right() - 40., r.top() + 6., 30., 32.),
+            "close",
+            "Удалить правило",
+            t,
+        ) {
+            let mut updated = rules.to_vec();
+            updated.remove(index);
+            self.edit_routing(state, "rules", V::Array(updated), send);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_open_sections_are_saved_and_corrupt_preferences_are_ignored() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("rule-groups.json");
+        let mut groups = Groups::load(path.clone());
+        assert!(groups.open.is_empty());
+        for key in ["site", "file", "folder", "file"] {
+            groups.toggle(key).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"["folder","site"]"#
+        );
+        assert_eq!(Groups::load(path.clone()).open, groups.open);
+        std::fs::write(&path, b"[").unwrap();
+        assert!(Groups::load(path).open.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
