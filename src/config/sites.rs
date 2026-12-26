@@ -118,6 +118,56 @@ pub(super) fn routes(sites: &[V], tun: bool, rules: &mut Vec<V>) {
     }
 }
 
+/// Split routing must keep the direct side functional without an exit. Match
+/// DNS in the same suffix order as the data path. A/AAAA for protected sites
+/// are virtual addresses known only to this router. Route their recovered
+/// hostname before sniffing, so a hidden/other SNI cannot downgrade it.
+pub(super) fn guard(dns: &mut V, rules: &mut Vec<V>, start: usize, fallback: &str, programs: &[V]) {
+    let mut bypass = dns["servers"][0].clone();
+    bypass["tag"] = json!("bypass-dns");
+    dns["servers"].as_array_mut().unwrap().push(bypass);
+    // Windows DNS often runs in a shared process. A direct app must still
+    // be able to resolve names while the server is down.
+    if fallback == "direct" || programs.iter().any(|r| r["action"] == "direct") {
+        dns["final"] = json!("bypass-dns");
+    }
+    let mut dns_rules = Vec::new();
+    let mut virtual_ips = false;
+    for site in rules[start..]
+        .iter()
+        .filter(|r| r["domain_suffix"].is_array())
+    {
+        let suffix = &site["domain_suffix"];
+        if site["outbound"] == "VPN" {
+            virtual_ips = true;
+            dns_rules.push(json!({"domain_suffix":suffix,"query_type":["A","AAAA"],"action":"route","server":"site-ip","rewrite_ttl":1}));
+            dns_rules.push(json!({"domain_suffix":suffix,"action":"route","server":"protected"}));
+        } else {
+            dns_rules.push(json!({"domain_suffix":suffix,"action":"route","server":"bypass-dns"}));
+        }
+    }
+    if virtual_ips {
+        dns["servers"].as_array_mut().unwrap().push(json!({
+            "type":"fakeip","tag":"site-ip","inet4_range":"198.18.0.0/15","inet6_range":"fc00::/18"
+        }));
+        // TUN normally contains IP destinations. A name already present on
+        // entry comes from FakeIP. Unknown synthetic addresses are rejected
+        // by sing-box before matching. Never reinterpret them as direct.
+        rules.insert(
+            start,
+            json!({"inbound":"adapter","domain_regex":[".+"],"action":"route","outbound":"VPN"}),
+        );
+    }
+    dns["rules"] = json!(dns_rules);
+    if fallback == "direct" && programs.iter().any(|r| r["action"] == "vpn") {
+        // With protected programs, failed process attribution must not
+        // silently select the direct default. Site rules still come first.
+        rules.push(
+            json!({"process_path_regex":[".+"],"invert":true,"action":"route","outbound":"VPN"}),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

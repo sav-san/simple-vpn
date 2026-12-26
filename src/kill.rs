@@ -11,12 +11,15 @@ mod wfp;
 pub const UNCONFIRMED: &str =
     "Блокировка сети не подтверждена. Проверьте службу BFE и перезапустите SimpleVPN.";
 pub const CONFLICT: &str =
-    "Kill Switch требует TUN, защищённый DNS и маршрут всего трафика через VPN.";
+    "Для Kill Switch нужны TUN, выключенный локальный DNS и хотя бы один маршрут через VPN. Для сайтов также нужен прокси.";
 pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Default, Clone, Debug)]
 pub struct Protection {
     pub enabled: bool,
+    // Preserve the effective all-VPN route of 0.2.7 installations until
+    // the owner explicitly re-enables saved split routes.
+    pub legacy: bool,
     pub error: Option<String>,
 }
 
@@ -31,10 +34,12 @@ impl Protection {
     pub fn apply(&self, cfg: &mut V) {
         cfg["killSwitch"] = json!(self.enabled);
         if self.enabled {
-            cfg["mode"] = json!("vpn");
-            cfg["defaultRoute"] = json!("vpn");
+            cfg["killMigration"] = json!(self.legacy && cfg["mode"] != "vpn");
+            if self.legacy {
+                cfg["mode"] = json!("vpn");
+            }
             cfg["localDns"] = json!(false);
-            if cfg["connection"] == "proxy" {
+            if cfg["connection"] == "proxy" || needs_proxy(cfg) {
                 cfg["connection"] = json!("both");
             } else if cfg["connection"].is_null() {
                 cfg["connection"] = json!("tun");
@@ -47,15 +52,16 @@ impl Protection {
 // restored profile store. An existing WFP policy also implies strict mode
 // if power was lost between the OS commit and writing the marker.
 pub fn restore(marker: &Path) -> Protection {
-    let desired = match std::fs::read(marker) {
-        Ok(v) => v != b"false",
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+    let (desired, legacy) = match std::fs::read(marker) {
+        Ok(v) => (v != b"false", v != br#""routes""#),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, true),
+        Err(_) => (true, true),
     };
     match inspect() {
         Ok(false) if !desired => Protection::default(),
         Err(e) if !desired => Protection {
             enabled: false,
+            legacy: false,
             error: Some(e),
         },
         existing => {
@@ -66,6 +72,7 @@ pub fn restore(marker: &Path) -> Protection {
             };
             Protection {
                 enabled: true,
+                legacy,
                 error: outcome.err(),
             }
         }
@@ -81,8 +88,37 @@ pub fn unlock(marker: &Path) -> Result<()> {
     deactivate()
 }
 
+fn has_route(cfg: &V, route: &str) -> bool {
+    cfg["mode"] == route
+        || (cfg["mode"] == "mixed"
+            && (cfg["defaultRoute"] == route
+                || cfg["rules"]
+                    .as_array()
+                    .is_some_and(|rules| rules.iter().any(|rule| rule["action"] == route))))
+}
+
+pub fn has_vpn_route(cfg: &V) -> bool {
+    has_route(cfg, "vpn")
+}
+
+pub fn has_direct_route(cfg: &V) -> bool {
+    cfg["mode"] == "mixed" && has_route(cfg, "direct")
+}
+
+pub fn split(cfg: &V) -> bool {
+    cfg["killSwitch"] == true && has_direct_route(cfg)
+}
+
+pub fn needs_proxy(cfg: &V) -> bool {
+    cfg["mode"] == "mixed"
+        && cfg["rules"]
+            .as_array()
+            .is_some_and(|rules| rules.iter().any(|r| r["kind"] == "site"))
+}
+
 pub fn compatible(cfg: &V) -> bool {
-    cfg["mode"] == "vpn"
+    has_vpn_route(cfg)
+        && (!needs_proxy(cfg) || cfg["connection"] == "both")
         && cfg["localDns"] == false
         && matches!(cfg["connection"].as_str(), Some("tun" | "both"))
 }
@@ -101,6 +137,7 @@ enum Action {
     Dhcp,
     Neighbor(u16),
     Endpoint(SocketAddr, u8),
+    Routed(u8),
     Tunnel(u64),
 }
 #[derive(Copy, Clone, Debug)]
@@ -119,7 +156,7 @@ impl Rule {
             Action::Loopback => 2,
             Action::Dhcp => 3,
             Action::Neighbor(t) => t as u128,
-            Action::Endpoint(..) | Action::Tunnel(..) => return 0, // dynamic, BFE assigns a GUID
+            Action::Endpoint(..) | Action::Routed(_) | Action::Tunnel(..) => return 0, // dynamic, BFE assigns a GUID
         };
         let layer = match self.layer {
             Layer::Connect => 1,
@@ -163,6 +200,26 @@ fn baseline() -> Vec<Rule> {
                     add(Action::Neighbor(135));
                     add(Action::Neighbor(136));
                 }
+            }
+        }
+    }
+    plan
+}
+
+// Only the installed router running under SYSTEM can open physical sockets.
+// Transport has no application ID, so ALE is the identity enforcement point.
+// The permit set is dynamic and disappears with the routing engine.
+fn routed_egress() -> Vec<Rule> {
+    let mut plan = vec![];
+    for layer in [Layer::Connect, Layer::Transport] {
+        for v6 in [false, true] {
+            for protocol in [6, 17] {
+                plan.push(Rule {
+                    layer,
+                    v6,
+                    boot: false,
+                    action: Action::Routed(protocol),
+                });
             }
         }
     }
@@ -250,6 +307,18 @@ pub fn verify() -> Result<()> {
 }
 
 impl Lease {
+    pub fn routed(binary: &Path) -> Result<Self> {
+        verify()?;
+        #[cfg(windows)]
+        {
+            Self::permit(binary, &routed_egress())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = binary;
+            Err(UNCONFIRMED.into())
+        }
+    }
     pub fn start(binary: &Path, sing: &mut V, cancelled: &impl Fn() -> bool) -> Result<Self> {
         #[cfg(not(windows))]
         {
@@ -339,7 +408,46 @@ mod tests {
         }
     }
     #[test]
-    fn direct_routes_proxy_only_and_local_dns_cannot_survive_strict_mode() {
+    fn routed_permits_are_temporary_and_never_receive_or_boot_exceptions() {
+        let routes = routed_egress();
+        assert_eq!(routes.len(), 8);
+        for v6 in [false, true] {
+            for layer in [Layer::Connect, Layer::Transport] {
+                for proto in [6, 17] {
+                    assert!(routes.iter().any(|r| r.action == Action::Routed(proto)
+                        && r.v6 == v6
+                        && r.layer == layer
+                        && !r.boot
+                        && r.key() == 0));
+                }
+            }
+        }
+        assert!(!baseline()
+            .iter()
+            .any(|r| matches!(r.action, Action::Routed(_))));
+    }
+
+    #[test]
+    fn only_valid_split_policies_can_start_a_standby_router() {
+        let mut cfg = json!({"mode":"mixed","defaultRoute":"direct","connection":"tun","localDns":false,"rules":[]});
+        assert!(!compatible(&cfg));
+        cfg["rules"] = json!([{"kind":"site","action":"vpn","path":"https://example.org"}]);
+        assert!(!compatible(&cfg));
+        cfg["connection"] = json!("both");
+        assert!(compatible(&cfg));
+        assert!(crate::config::standby(&cfg, 1234, "test").is_err());
+        cfg["killSwitch"] = json!(true);
+        assert!(crate::config::standby(&cfg, 1234, "test").is_ok());
+        cfg["mode"] = json!("vpn");
+        assert!(compatible(&cfg));
+        assert!(!split(&cfg));
+        assert!(crate::config::standby(&cfg, 1234, "test").is_err());
+        cfg["mode"] = json!("direct");
+        assert!(!compatible(&cfg));
+    }
+
+    #[test]
+    fn migration_keeps_previously_suspended_exceptions_inactive() {
         let mut cfg = json!({"connection":"proxy","mode":"mixed","localDns":true,"defaultRoute":"direct",
             "rules":[{"kind":"folder","path":"C:/apps","action":"direct"},
                 {"kind":"site","path":"https://example.org","action":"direct"}],
@@ -349,6 +457,7 @@ mod tests {
         assert!(build(&cfg).is_err());
         let policy = Protection {
             enabled: true,
+            legacy: true,
             error: None,
         };
         policy.apply(&mut cfg);

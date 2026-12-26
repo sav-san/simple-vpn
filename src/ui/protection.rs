@@ -7,8 +7,11 @@ pub(super) enum Protection {
     Unknown,
     Off,
     Active,
+    Pending,
     Alert,
 }
+
+pub(super) use crate::kill::has_direct_route;
 
 impl Protection {
     pub(super) fn read(state: &V) -> Self {
@@ -18,11 +21,18 @@ impl Protection {
             Self::Alert
         } else if state["killSwitch"] == false {
             Self::Off
-        } else if state["killReady"] == true
-            && state["mode"] == "vpn"
-            && state["localDns"] == false
-            && matches!(s(&state["connection"]), "tun" | "both")
+        } else if !crate::kill::has_vpn_route(state)
+            || state["localDns"] != false
+            || !matches!(s(&state["connection"]), "tun" | "both")
+            || (crate::kill::needs_proxy(state)
+                && (state["connection"] != "both" || !s(&state["proxyError"]).is_empty()))
         {
+            Self::Alert
+        } else if state["killRoutingPending"] == true
+            || (crate::kill::needs_proxy(state) && state["proxyPending"] == true)
+        {
+            Self::Pending
+        } else if state["killReady"] == true {
             Self::Active
         } else {
             Self::Alert
@@ -34,8 +44,9 @@ impl Protection {
             Self::Unknown => "Нет данных о состоянии Kill Switch",
             Self::Off => "Kill Switch выключен. Без VPN возможен прямой доступ в интернет.",
             Self::Active => {
-                "Kill Switch включён. Выход приложений в интернет без VPN заблокирован."
+                "При обрыве блокируются соединения с маршрутом «Через VPN». Прямые подключения сохраняют ваш обычный IP."
             }
+            Self::Pending => "Обновляем маршруты. Прямые подключения могут временно прерваться.",
             Self::Alert => "Защита не подтверждена. Проверьте Kill Switch в настройках.",
         }
     }
@@ -62,6 +73,7 @@ impl super::Ui {
         let status = Protection::read(state);
         let text = match status {
             Protection::Active => "Kill Switch · вкл.",
+            Protection::Pending => "Kill Switch · запуск",
             Protection::Off => "Kill Switch · выкл.",
             Protection::Alert => "Kill Switch · сбой",
             Protection::Unknown => "Kill Switch · ?",
@@ -101,6 +113,7 @@ mod tests {
         assert_eq!(Protection::read(&V::Null), Protection::Unknown);
         for (field, value, status) in [
             ("phase", json!("offline"), Protection::Active),
+            ("killRoutingPending", json!(true), Protection::Pending),
             ("connection", json!("both"), Protection::Active),
             ("connection", json!("proxy"), Protection::Alert),
             ("mode", json!("direct"), Protection::Alert),
@@ -117,22 +130,44 @@ mod tests {
     }
 
     #[test]
-    fn normal_options_do_not_change_guard_or_override_strict_routes() {
-        let cfg = json!({"killSwitch":true, "connection":"both","mode":"vpn",
-            "localDns":false,"rules":[{"kind":"file","action":"direct"}]});
+    fn protected_settings_keep_split_routes_and_force_capture_for_sites() {
+        let cfg = json!({"killSwitch":true,"killReady":true,"connection":"tun","mode":"mixed",
+            "localDns":false,"defaultRoute":"direct","rules":[{"kind":"file","action":"vpn","path":"C:/App.exe"}]});
+        assert_eq!(Protection::read(&cfg), Protection::Active);
+        assert!(has_direct_route(&cfg));
         for (key, value) in [
             ("auto", json!(true)),
             ("connection", json!("proxy")),
             ("localDns", json!(true)),
-            ("mode", json!("mixed")),
-            ("rules", json!([])),
         ] {
             let options = settings(&cfg, key, value);
             assert!(options.get("killSwitch").is_none());
-            assert_eq!(options["mode"], "vpn");
+            assert_eq!(options["mode"], "mixed");
+            assert_eq!(options["defaultRoute"], "direct");
             assert_eq!(options["localDns"], false);
             assert!(matches!(s(&options["connection"]), "tun" | "both"));
             assert_eq!(options["rules"], cfg["rules"]);
         }
+        let rules = json!([{"kind":"site","action":"vpn","path":"https://example.org"}]);
+        let mut next = settings(&cfg, "rules", rules.clone());
+        assert_eq!(next["rules"], rules);
+        assert_eq!(next["connection"], "both");
+        next["killSwitch"] = json!(true);
+        next["killReady"] = json!(true);
+        assert_eq!(Protection::read(&next), Protection::Active);
+        assert_eq!(
+            settings(&next, "connection", json!("tun"))["connection"],
+            "both"
+        );
+        next["proxyPending"] = json!(true);
+        assert_eq!(Protection::read(&next), Protection::Pending);
+        next["proxyPending"] = json!(false);
+        next["proxyError"] = json!("error");
+        assert_eq!(Protection::read(&next), Protection::Alert);
+        next["proxyError"] = V::Null;
+        next["connection"] = json!("tun");
+        assert_eq!(Protection::read(&next), Protection::Alert);
+        next["rules"] = json!([]);
+        assert_eq!(Protection::read(&next), Protection::Alert);
     }
 }

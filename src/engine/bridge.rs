@@ -63,11 +63,25 @@ impl Bridge {
             "type":"socks", "tag":"xray-uplink", "listen":"127.0.0.1",
             "listen_port":uplink_port, "users":[{"username":"egress","password":password}]
         }));
+        // The Xray uplink must keep the pinned VPN resolver even when
+        // ordinary direct destinations use their own split DNS transport.
+        let tag = if sing["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "direct" && o["domain_resolver"] == "bypass-dns")
+        {
+            sing["outbounds"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"direct","tag":"xray.pinned","domain_resolver":"bootstrap"}));
+            "xray.pinned"
+        } else {
+            "direct"
+        };
         sing["route"]["rules"].as_array_mut().unwrap().insert(
             0,
-            json!({
-                "inbound":"xray-uplink","action":"route","outbound":"direct"
-            }),
+            json!({"inbound":"xray-uplink","action":"route","outbound":tag}),
         );
         let mut accounts = Vec::new();
         let mut rules = Vec::new();
@@ -225,6 +239,32 @@ mod tests {
         assert_ne!(uplink["listen_port"], sock["port"]);
         assert!(!sing.to_string().contains("bf000d23"));
         assert!(!xray.to_string().contains("hy.example.org"));
+    }
+
+    #[test]
+    fn split_routing_keeps_xray_on_the_pinned_resolver() {
+        let mut cfg = profiles();
+        cfg["killSwitch"] = json!(true);
+        cfg["defaultRoute"] = json!("direct");
+        cfg["localDns"] = json!(false);
+        cfg["rules"] =
+            json!([{"kind":"site","action":"vpn","path":"https://youtube.com","youtube":true}]);
+        let mut sing =
+            config::build(&cfg, false, &["s0".into(), "s1".into()], 39001, "control").unwrap();
+        let _bridge = Bridge::prepare(&mut sing).unwrap().unwrap();
+        let uplink = &sing["route"]["rules"][0];
+        assert_eq!(uplink["inbound"], "xray-uplink");
+        assert_eq!(uplink["outbound"], "xray.pinned");
+        let outbounds = sing["outbounds"].as_array().unwrap();
+        for (tag, dns) in [("direct", "bypass-dns"), ("xray.pinned", "bootstrap")] {
+            assert_eq!(
+                outbounds.iter().find(|o| o["tag"] == tag).unwrap()["domain_resolver"],
+                dns
+            );
+        }
+        if let (Some(binary), Some(_)) = (std::env::var_os("SING_BOX"), std::env::var_os("XRAY")) {
+            Engine::validate(Path::new(&binary), &cfg).unwrap();
+        }
     }
 
     #[test]

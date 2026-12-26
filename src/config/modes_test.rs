@@ -209,3 +209,44 @@ fn site_detection_is_limited_to_active_split_routing_and_the_adapter() {
         }
     }
 }
+
+#[test]
+fn selective_dns_and_standby_keep_site_rules_without_real_exits() {
+    let mut cfg = profile();
+    cfg["connection"] = json!("both");
+    cfg["killSwitch"] = json!(true);
+    cfg["localDns"] = json!(false);
+    cfg["rules"] = json!([
+        {"kind":"site","action":"vpn","path":"https://youtube.com","youtube":true},
+        {"kind":"site","action":"direct","path":"https://music.youtube.com"}
+    ]);
+    let active = generated(&cfg, false);
+    check_core(&active, "active, selective");
+    let idle = standby(&cfg, 1234, "test").unwrap();
+    check_core(&idle, "standby, selective");
+    assert_eq!(active["dns"], idle["dns"]);
+    assert_eq!(active["route"], idle["route"]);
+    assert_eq!(idle["outbounds"][0]["outbounds"], json!(["WAIT", "guard"]));
+    assert!(!idle.to_string().contains("fixture"));
+    assert_eq!(idle["outbounds"][2]["type"], "block");
+    assert_eq!(idle["dns"]["final"], "bypass-dns");
+    assert_eq!(idle["dns"]["servers"][1]["detour"], "VPN");
+    assert_eq!(idle["dns"]["servers"][3]["type"], "fakeip");
+    assert_eq!(idle["outbounds"][3]["domain_resolver"], "bypass-dns");
+    let Some(core) = std::env::var_os("SING_BOX") else {
+        return;
+    };
+    let mut child = Command::new("python3")
+        .args(["-B", "tests/site_dns.py"])
+        .arg(core)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&idle).unwrap())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}

@@ -97,6 +97,52 @@ fn sites_match_connect_and_sniffed_tls_before_application_rules() {
     run_cases(core, cases);
 }
 
+#[test]
+fn selective_kill_switch_keeps_direct_sites_during_vless_loss_and_manual_stop() {
+    let Some(core) = std::env::var_os("SING_BOX") else {
+        return;
+    };
+    let mut cases = vec![];
+    // The test replaces matching Windows process paths with the simulated
+    // browser's inbound tag, without changing precedence or route actions.
+    for (fallback, folder, file, site, other) in [
+        ("direct", None, None, "vpn", "direct"),
+        ("vpn", None, None, "direct", "fixture"),
+        ("direct", Some("vpn"), None, "direct", "fixture"),
+        ("direct", Some("direct"), Some("vpn"), "direct", "fixture"),
+    ] {
+        let mut rules = vec![
+            json!({"kind":"site","path":"https://youtube.com","youtube":true,"action":site}),
+            json!({"kind":"site","path":"https://music.youtube.com",
+                   "action":if site == "vpn" {"direct"} else {"vpn"}}),
+        ];
+        if let Some(action) = folder {
+            rules.push(json!({"kind":"folder", "path":"C:/Apps", "action":action}));
+        }
+        if let Some(action) = file {
+            rules.push(json!({"kind":"file", "path":"C:/Apps/browser.exe", "action":action}));
+        }
+        let cfg = json!({
+            "killSwitch":true, "connection":"both", "mode":"mixed", "localDns":false,
+            "defaultRoute":fallback, "rules":rules,
+            "groups":[{"servers":[{"id":"fixture",
+                "outbound":{"type":"http","server":"127.0.0.1","server_port":1}
+            }]}]
+        });
+        let matched = if site == "vpn" { "fixture" } else { "direct" };
+        let sites = json!({
+            "youtube.com":matched, "www.youtube.com":matched,
+            "youtu.be":matched, "i.ytimg.com":matched, "r1.googlevideo.com":matched,
+            "music.youtube.com":other, "notyoutube.com":other, "portal.example":other
+        });
+        let active = build(&cfg, false, &["fixture".into()], 34021, "test").unwrap();
+        let idle = super::standby(&cfg, 34021, "test").unwrap();
+        cases.push(json!({"config":active, "sites":sites, "outage":true}));
+        cases.push(json!({"config":idle, "sites":sites, "standby":true}));
+    }
+    run_cases(core, cases);
+}
+
 fn run_cases(core: std::ffi::OsString, cases: Vec<serde_json::Value>) {
     let mut child = Command::new("python3")
         .arg("tests/proxy_routes.py")

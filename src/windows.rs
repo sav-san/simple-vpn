@@ -51,7 +51,7 @@ pub fn dispatch() -> Result<()> {
             if crate::sysproxy::has_backup() {
                 // Give the non-elevated owner a chance to restore WinINet.
                 // Keep the installed recovery program in place on failure.
-                let _ = channel::request(&endpoint(), "stop", Value::Null);
+                let _ = channel::request(&endpoint(), "prepareUninstall", Value::Null);
                 let deadline = Instant::now() + Duration::from_secs(6);
                 while crate::sysproxy::has_backup() {
                     if Instant::now() >= deadline {

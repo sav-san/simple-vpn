@@ -1,6 +1,7 @@
 use super::Ui;
 use super::*;
 use crate::config::{site_host, sorted_rules, youtube_host, YOUTUBE_DOMAINS};
+use crate::kill::{has_vpn_route, needs_proxy};
 
 pub(super) fn button(
     ui: &mut egui::Ui,
@@ -125,6 +126,7 @@ fn check_row(
 // and then turn either off, without introducing an invalid all-off state.
 pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -> Option<V> {
     let strict = state["killSwitch"] == true;
+    let proxy_required = strict && needs_proxy(state);
     let need_other = "Сначала включите другой способ подключения";
     let (title, proxy, tun) = match s(&state["connection"]) {
         "both" => ("Смешанный", true, true),
@@ -139,9 +141,17 @@ pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -
         if check_row(
             ui,
             "Прокси",
-            "Системный прокси Windows",
+            if proxy_required {
+                "Обязателен для правил сайтов"
+            } else {
+                "Системный прокси Windows"
+            },
             proxy,
-            (!tun).then_some(need_other),
+            if proxy_required {
+                Some("Kill Switch использует имена сайтов из запросов к прокси")
+            } else {
+                (!tun).then_some(need_other)
+            },
             t,
         ) {
             next = Some(settings(
@@ -241,22 +251,31 @@ pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -
     next
 }
 
-fn choose(ui: &mut egui::Ui, r: Rect, value: &str, global: bool, t: Theme) -> Option<&'static str> {
-    let values: &[(&'static str, &'static str)] = if global {
-        &[
-            ("mixed", "По правилам"),
-            ("vpn", "Всё через VPN"),
-            ("direct", "Всё напрямую"),
-        ]
-    } else {
-        &[("vpn", "Через VPN"), ("direct", "Напрямую")]
-    };
+fn choose(
+    ui: &mut egui::Ui,
+    r: Rect,
+    value: &str,
+    mode: Option<&V>,
+    t: Theme,
+) -> Option<&'static str> {
+    let values: &[(&'static str, &'static str)] =
+        if mode.is_some_and(|state| state["killSwitch"] == true) {
+            &[("mixed", "По правилам"), ("vpn", "Всё через VPN")]
+        } else if mode.is_some() {
+            &[
+                ("mixed", "По правилам"),
+                ("vpn", "Всё через VPN"),
+                ("direct", "Всё напрямую"),
+            ]
+        } else {
+            &[("vpn", "Через VPN"), ("direct", "Напрямую")]
+        };
     let title = values
         .iter()
         .find(|(k, _)| *k == value)
         .unwrap_or(&values[0])
         .1;
-    let (b, key) = picker(ui, r, title, global, t);
+    let (b, key) = picker(ui, r, title, mode.is_some(), t);
     let mut next = None;
     popup_below_widget(ui, key, &b, PopupCloseBehavior::CloseOnClick, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -458,8 +477,12 @@ impl Ui {
         );
         let desc = match status {
             Protection::Unknown => "Нет связи со службой",
-            Protection::Active => "Без VPN интернет заблокирован",
-            Protection::Off => "Блокировать интернет без VPN",
+            Protection::Active if protection::has_direct_route(state) => {
+                "Защищены маршруты «Через VPN»"
+            }
+            Protection::Active => "Весь трафик защищён от обрыва",
+            Protection::Pending => "Применяем правила подключения…",
+            Protection::Off => "Блокировать маршруты VPN при обрыве",
             Protection::Alert => "Защита не подтверждена",
         };
         limited(
@@ -481,8 +504,12 @@ impl Ui {
         if enabled && response.clicked() {
             self.open(if requested { "killOff" } else { "killOn" });
         }
-        if status == Protection::Alert && !s(&state["killError"]).is_empty() {
-            paragraph(ui, s(&state["killError"]), t.danger);
+        if status == Protection::Alert {
+            let error = [s(&state["killError"]), s(&state["proxyError"])]
+                .into_iter()
+                .find(|msg| !msg.is_empty())
+                .unwrap_or_else(|| status.description());
+            paragraph(ui, error, t.danger);
         }
     }
 
@@ -505,13 +532,25 @@ impl Ui {
             return full(ui, "Закрыть", "", "", t);
         }
         if enable {
-            paragraph(ui,"Без VPN интернет будет заблокирован на всём компьютере. Это может прервать удалённый доступ. Блокировка сохранится при отключении VPN, закрытии приложения и после перезагрузки.",t.text);
-            paragraph(ui,"Включится TUN. Трафик всех приложений пойдёт через VPN. Исключения сохранятся, но перестанут действовать. Локальный DNS отключится.",t.muted);
-            paragraph(
-                ui,
-                "Дождитесь подтверждения от службы. Сайты могут помнить IP, который уже получили.",
-                t.muted,
-            );
+            if !has_vpn_route(state) {
+                let reason = if state["mode"] == "direct" {
+                    "В режиме «Всё напрямую» нет трафика для защиты. Выберите «По правилам» или «Всё через VPN» в настройках маршрутизации."
+                } else {
+                    "Сначала добавьте правило «Через VPN» для сайта, приложения или папки либо направьте через VPN остальной трафик."
+                };
+                paragraph(ui, reason, t.text);
+                return full(ui, "Понятно", "", "primary", t);
+            }
+            if protection::has_direct_route(state) {
+                paragraph(ui, "При обрыве или отключении VPN соединения «Через VPN» будут заблокированы. Для прямых подключений ваш обычный IP останется виден.", t.text);
+            } else {
+                paragraph(ui, "С текущими правилами весь трафик идёт через VPN. При обрыве или отключении VPN доступ в интернет будет заблокирован.", t.text);
+            }
+            if needs_proxy(state) {
+                paragraph(ui, "Для сайтов включится системный прокси Windows. При скрытом имени сайта может сработать правило приложения или маршрут для остального трафика.", t.muted);
+            }
+            paragraph(ui, "Включится TUN, локальный DNS отключится. Защита действует на всём ПК даже после перезагрузки. При сбое службы могут прерваться все подключения, включая удалённый доступ.", t.muted);
+            paragraph(ui, "Дождитесь подтверждения от службы.", t.muted);
         } else {
             paragraph(ui,"После отключения защиты приложения смогут выходить в интернет напрямую при обрыве связи или выключении VPN. Сайты смогут увидеть ваш настоящий IP.",t.danger);
             paragraph(
@@ -531,6 +570,15 @@ impl Ui {
             send("killSwitch", json!(enable));
         }
         cancel
+    }
+
+    fn edit_routing(&mut self, state: &V, key: &str, value: V, send: &mut SendAction<'_>) {
+        let options = settings(state, key, value);
+        if state["killSwitch"] == true && !has_vpn_route(&options) {
+            self.notify("Для Kill Switch нужен хотя бы один маршрут «Через VPN». Сначала добавьте другое правило VPN или измените маршрут для остального трафика.");
+        } else {
+            send("options", options);
+        }
     }
 
     pub(super) fn settings_page(
@@ -560,29 +608,6 @@ impl Ui {
                     ui.ctx().request_repaint();
                 }
                 subhead(ui, "Маршрутизация приложений и сайтов", t);
-                if state["killSwitch"] == true {
-                    let r = block(ui, 50., t);
-                    left(
-                        ui.painter(),
-                        r.left_center() + vec2(13., 0.),
-                        "Режим",
-                        14.,
-                        t.text,
-                    );
-                    label(
-                        ui.painter(),
-                        r.right_center() - vec2(14., 0.),
-                        Align2::RIGHT_CENTER,
-                        "Всё через VPN",
-                        14.,
-                        t.text,
-                    );
-                    paragraph(ui,"Kill Switch приостанавливает все исключения. Правила для сайтов, файлов и папок сохранены.",t.muted);
-                    subhead(ui, "Способ подключения", t);
-                    paragraph(ui,"TUN обязателен. Локальный DNS отключён. В меню справа можно дополнительно включить системный прокси Windows и выбрать стек TUN.",t.muted);
-                    paragraph(ui,"Чтобы вернуть прямой доступ в интернет без VPN, выключите Kill Switch вверху этой страницы.",t.muted);
-                    return;
-                }
                 let policy = block(ui, 50., t);
                 left(
                     ui.painter(),
@@ -595,10 +620,19 @@ impl Ui {
                     ui,
                     Rect::from_center_size(policy.right_center() - vec2(94., 0.), vec2(162., 32.)),
                     s(&state["mode"]),
-                    true,
+                    Some(state),
                     t,
                 ) {
-                    send("options", settings(state, "mode", json!(mode)));
+                    let mut next = settings(state, "mode", json!(mode));
+                    // A suspended rule set might contain only direct routes.
+                    // Keep the VPN default so users can add protected targets.
+                    if state["killSwitch"] == true && mode == "mixed" && !has_vpn_route(&next) {
+                        next["defaultRoute"] = json!("vpn");
+                    }
+                    send("options", next);
+                }
+                if state["killMigration"] == true {
+                    paragraph(ui, "После обновления весь трафик по-прежнему идёт через VPN. Выберите «По правилам», чтобы вернуть сохранённые исключения. Для прямых подключений будет виден ваш обычный IP.", t.muted);
                 }
                 if state["mode"] == "mixed" {
                     let row = block(ui, 50., t);
@@ -613,10 +647,10 @@ impl Ui {
                         ui,
                         Rect::from_center_size(row.right_center() - vec2(78., 0.), vec2(130., 32.)),
                         s(&state["defaultRoute"]),
-                        false,
+                        None,
                         t,
                     ) {
-                        send("options", settings(state, "defaultRoute", json!(route)));
+                        self.edit_routing(state, "defaultRoute", json!(route), send);
                     }
                     let buttons = band(ui, 35.);
                     let compact = buttons.width() < 404.;
@@ -715,12 +749,12 @@ impl Ui {
                             ui,
                             bounds(r.right() - 175., r.top() + 8., 128., 32.),
                             s(&rule["action"]),
-                            false,
+                            None,
                             t,
                         ) {
                             let mut updated = rules.to_vec();
                             updated[i]["action"] = json!(route);
-                            send("options", settings(state, "rules", V::Array(updated)));
+                            self.edit_routing(state, "rules", V::Array(updated), send);
                         }
                         if glyph_button(
                             ui,
@@ -731,12 +765,16 @@ impl Ui {
                         ) {
                             let mut updated = rules.to_vec();
                             updated.remove(i);
-                            send("options", settings(state, "rules", V::Array(updated)));
+                            self.edit_routing(state, "rules", V::Array(updated), send);
                         }
                     }
                     if rules.iter().any(|r| r["kind"] == "site") {
                         paragraph(ui, "Сайт имеет приоритет над приложением. Для поддомена можно задать отдельное правило.", t.muted);
-                        paragraph(ui, "Для браузера рекомендуем «Смешанный» режим с прокси и TUN. Если домен не распознан, применяются правила приложений и маршрут для остального трафика.", t.muted);
+                        if state["killSwitch"] == true {
+                            paragraph(ui, "Для правил сайтов включён системный прокси Windows. Если имя сайта скрыто или соединение идёт по IP, могут сработать правила приложений или общий маршрут. Чтобы снизить риск утечки, направьте остальной трафик через VPN.", t.muted);
+                        } else {
+                            paragraph(ui, "Для браузера рекомендуем «Смешанный» режим с прокси и TUN. Если домен не распознан, применяются правила приложений и маршрут для остального трафика.", t.muted);
+                        }
                     } else {
                         paragraph(ui, "Чтобы направить через VPN только выбранные сайты, укажите для остального трафика «Напрямую» и добавьте сайт с направлением «Через VPN».", t.muted);
                     }
@@ -747,8 +785,12 @@ impl Ui {
                     paragraph(ui, "Чтобы настроить сайты, приложения и папки, выберите «По правилам». Сохранённые правила сейчас не действуют.", t.muted);
                 }
                 subhead(ui, "Способ подключения", t);
-                paragraph(ui, "В меню справа можно включить прокси Windows, TUN или оба сразу. Прокси используют только совместимые приложения. TUN охватывает и остальные.", t.muted);
-                paragraph(ui, "При автозапуске прокси включается после входа в Windows. Локальный DNS отправляет запросы вне VPN.", t.muted);
+                if state["killSwitch"] == true {
+                    paragraph(ui, "Kill Switch требует TUN и отключает локальный DNS. При остановке службы могут временно прерваться и прямые подключения.", t.muted);
+                } else {
+                    paragraph(ui, "В меню справа можно включить прокси Windows, TUN или оба сразу. Прокси используют только совместимые приложения. TUN охватывает и остальные.", t.muted);
+                    paragraph(ui, "При автозапуске прокси включается после входа в Windows. Локальный DNS отправляет запросы вне VPN.", t.muted);
+                }
                 paragraph(
                     ui,
                     "При изменении сетевых настроек подключение перезапустится.",
@@ -840,10 +882,10 @@ impl Ui {
         t: Theme,
         send: &mut SendAction<'_>,
     ) -> bool {
-        if state["mode"] != "mixed" || state["killSwitch"] == true {
+        if state["mode"] != "mixed" {
             paragraph(
                 ui,
-                "Правила сайтов доступны в режиме «По правилам» с выключенным Kill Switch.",
+                "Правила сайтов доступны в режиме «По правилам».",
                 t.muted,
             );
             return full(ui, "Закрыть", "", "", t);
@@ -880,7 +922,7 @@ impl Ui {
             ui,
             bounds(row.right() - 147., row.top(), 147., 33.),
             &self.route,
-            false,
+            None,
             t,
         ) {
             self.route = action.to_owned();
@@ -910,6 +952,13 @@ impl Ui {
             paragraph(ui, &YOUTUBE_DOMAINS.join(", "), t.muted);
         } else if let Some(host) = host {
             paragraph(ui, &format!("Правило для {host} и его поддоменов"), t.muted);
+        }
+        if state["killSwitch"] == true && state["connection"] != "both" {
+            paragraph(
+                ui,
+                "Для правил сайтов Kill Switch включит системный прокси Windows.",
+                t.muted,
+            );
         }
         if self.route == "direct" {
             paragraph(
@@ -1092,7 +1141,7 @@ impl Ui {
                     ui.add_space(12.);
                     let row=band(ui,34.);
                     left(ui.painter(),row.left_center(),"Направление",14.,t.text);
-                    if let Some(action)=choose(ui,bounds(row.right()-147.,row.top(),147.,33.),&self.route,false,t){self.route=action.to_owned();}
+                    if let Some(action)=choose(ui,bounds(row.right()-147.,row.top(),147.,33.),&self.route,None,t){self.route=action.to_owned();}
                     let (cancel,yes)=pair(ui,"Добавить","primary",t);
                     close|=cancel;
                     if yes{

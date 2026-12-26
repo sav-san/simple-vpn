@@ -179,6 +179,13 @@ impl Engine {
         Self::check(binary, &["check", "-c", "stdin"], &config)
     }
 
+    pub fn validate_standby(binary: &Path, cfg: &V) -> Result<(), String> {
+        Self::check(
+            binary,
+            &["check", "-c", "stdin"],
+            &config::standby(cfg, 33421, "check-only")?,
+        )
+    }
     fn check(binary: &Path, args: &[&str], cfg: &V) -> Result<(), String> {
         let mut process = Process::launch(binary, args, cfg)?;
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -199,12 +206,33 @@ impl Engine {
         allowed: &[String],
         cancelled: impl Fn() -> bool,
     ) -> Result<Arc<Self>, String> {
+        Self::launch(binary, cfg, probe_only, allowed, false, cancelled)
+    }
+    pub fn standby(
+        binary: &Path,
+        cfg: &V,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Arc<Self>, String> {
+        Self::launch(binary, cfg, false, &["guard".into()], true, cancelled)
+    }
+    fn launch(
+        binary: &Path,
+        cfg: &V,
+        probe_only: bool,
+        allowed: &[String],
+        standby: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Arc<Self>, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| START_ERR)?;
         let port = listener.local_addr().map_err(|_| START_ERR)?.port();
         let mut bytes = [0u8; 32];
         OsRng.try_fill_bytes(&mut bytes).map_err(|_| START_ERR)?;
         let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let mut config = config::build(cfg, probe_only, allowed, port, &secret)?;
+        let mut config = if standby {
+            config::standby(cfg, port, &secret)?
+        } else {
+            config::build(cfg, probe_only, allowed, port, &secret)?
+        };
         let proxy_port = config["inbounds"]
             .as_array()
             .unwrap()
@@ -220,7 +248,10 @@ impl Engine {
         if cancelled() {
             return Err(START_ERR.into());
         }
-        let lease = if cfg["killSwitch"] == true {
+        let split = !probe_only && crate::kill::split(cfg);
+        let lease = if standby {
+            None
+        } else if cfg["killSwitch"] == true {
             Some(Lease::start(binary, &mut config, &cancelled)?)
         } else {
             None
@@ -273,6 +304,13 @@ impl Engine {
                         .is_ok()
                     })
                 {
+                    // Do not open the router's direct egress until its
+                    // authenticated controller and capture listeners exist.
+                    let lease = if split {
+                        Some(Lease::routed(binary)?)
+                    } else {
+                        lease
+                    };
                     if let Some(lease) = lease {
                         if !probe_only {
                             lease.tunnel(&cancelled)?;

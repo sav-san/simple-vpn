@@ -56,15 +56,14 @@ fn settings(v: &V, key: &str, value: V) -> V {
         "tunStack": v["tunStack"].as_str().unwrap_or("auto"), "localDns": v["localDns"] == true
     });
     options[key] = value;
-    // Neither ordinary settings nor automation can turn off strict routing.
     // Only the explicit, confirmed killSwitch command may change protection.
+    // Keep application and site rules editable while enforcing the capture
+    // requirements of the resulting rule set, including the first site.
     if v["killSwitch"] == true {
-        options["mode"] = json!("vpn");
         options["localDns"] = json!(false);
-        if options["connection"] != "both" {
-            options["connection"] = json!("tun");
+        if options["connection"] == "proxy" || crate::kill::needs_proxy(&options) {
+            options["connection"] = json!("both");
         }
-        options["rules"] = v["rules"].clone();
     }
     options
 }

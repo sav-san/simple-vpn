@@ -191,7 +191,7 @@ impl Ui {
         let protection = Protection::read(state);
         let power = click(ui, Rect::from_center_size(center, Vec2::splat(2. * size)))
             .on_hover_text(if wanted && protection == Protection::Active {
-                "Отключить VPN и заблокировать доступ в интернет"
+                "Отключить VPN. Соединения с маршрутом «Через VPN» будут заблокированы."
             } else if wanted {
                 "Отключить"
             } else {
@@ -381,16 +381,22 @@ impl Ui {
         let protection_alert = protection == Protection::Alert;
         let note = if !disconnected.is_empty() {
             disconnected
-        } else if protection_alert {
-            Protection::Alert.description()
         } else if !proxy_error.is_empty() {
             proxy_error
+        } else if protection_alert {
+            Protection::Alert.description()
+        } else if protection == Protection::Pending {
+            Protection::Pending.description()
         } else if offline {
             s(&state["reason"])
         } else if direct {
             "Трафик приложений идёт напрямую"
         } else if !wanted && protection == Protection::Active {
-            "Интернет заблокирован до подключения VPN"
+            if protection::has_direct_route(state) {
+                "Соединения «Через VPN» заблокированы. Прямые подключения доступны."
+            } else {
+                "Интернет заблокирован до подключения VPN"
+            }
         } else {
             ""
         };

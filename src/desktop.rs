@@ -119,19 +119,22 @@ struct Window {
     ctx: egui::Context,
     tx: Sender<Event>,
 }
+fn login_worker(state: &V) -> bool {
+    state["auto"] == true || (crate::kill::split(state) && crate::kill::needs_proxy(state))
+}
+
 impl Window {
     fn event(&self, cmd: &str, mut v: V) {
-        if v["wanted"] == true
+        if v["proxyWanted"] == true
             && matches!(v["connection"].as_str(), Some("both" | "proxy"))
             && v["proxyWorker"] != true
             && crate::proxy_watch::ensure().is_err()
         {
             v["proxyError"] = json!("Не удалось запустить настройку прокси Windows.");
         }
-        let startup_error = matches!(cmd, "state" | "options")
-            && v["auto"]
-                .as_bool()
-                .is_some_and(|auto| startup::sync(auto).is_err());
+        let startup_error = matches!(cmd, "state" | "options" | "killSwitch")
+            && v["auto"].is_boolean()
+            && startup::sync(login_worker(&v)).is_err();
         if self.tx.send((cmd.to_string(), v)).is_ok() {
             if startup_error {
                 let _ = self.tx.send(("error".into(), json!("Не удалось настроить автозапуск значка и уведомлений. Проверьте параметры входа Windows.")));
@@ -271,7 +274,12 @@ fn tray_enabled() -> bool {
     while Instant::now() < deadline {
         if let Ok(state) = action("state", V::Null) {
             if let Some(enabled) = state["auto"].as_bool() {
-                let _ = startup::sync(enabled);
+                let _ = startup::sync(login_worker(&state));
+                // Site protection needs WinINet on login even if auto-connect
+                // and the tray are disabled. Keep only the proxy worker alive.
+                if !enabled && state["proxyWanted"] == true {
+                    let _ = crate::proxy_watch::ensure();
+                }
                 return enabled;
             }
         }

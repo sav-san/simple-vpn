@@ -51,6 +51,7 @@ pub fn run() -> io::Result<()> {
     let mut recovery = false;
     let mut misses = 0;
     let mut since_stopped = None;
+    let mut handoff = None;
     loop {
         let status = match channel::request(&endpoint, "proxy", report.take()) {
             Ok(v) => {
@@ -72,6 +73,17 @@ pub fn run() -> io::Result<()> {
             .as_u64()
             .and_then(|v| u16::try_from(v).ok())
             .filter(|_| wanted);
+        // Avoid switching back to the user's previous PAC/proxy in the
+        // short gap between a live router and its standby replacement.
+        if wanted && status["keepProxy"] == true && port.is_none() && recovery {
+            if handoff.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(8) {
+                report = json!({"pid":std::process::id()});
+                thread::sleep(Duration::from_millis(150));
+                continue;
+            }
+        } else {
+            handoff = None;
+        }
         let result = if port.is_some() && !recovery && startup::recovery(true).is_err() {
             Err("Не удалось включить восстановление прокси при входе в Windows.".to_owned())
         } else {

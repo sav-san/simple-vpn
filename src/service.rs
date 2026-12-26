@@ -179,6 +179,12 @@ struct Inner {
     serial: u64,
     wanted: bool,
     live: Option<Live>,
+    standby: Option<Arc<Engine>>,
+    guard_starting: bool,
+    guard_retry: u64,
+    guard_error: Option<String>,
+    closing: bool,
+    uninstall_until: u64,
     pending: V,
     pings: V,
     logs: Vec<V>,
@@ -235,10 +241,23 @@ impl Inner {
         !self.protection.enabled && self.cfg["mode"] == "direct"
     }
     fn proxy_wanted(&self) -> bool {
-        self.wanted && matches!(text(&self.cfg["connection"]), "proxy" | "both")
+        if self.closing || self.uninstall_until > now() {
+            return false;
+        }
+        let sites =
+            self.protection.ready() && !self.protection.legacy && kill::needs_proxy(&self.cfg);
+        (self.wanted
+            || self.standby.is_some()
+            || self.guard_starting
+            || (sites && kill::has_direct_route(&self.cfg)))
+            && (sites || matches!(text(&self.cfg["connection"]), "proxy" | "both"))
     }
     fn proxy_port(&self) -> Option<u16> {
-        self.live.as_ref().and_then(|l| l.engine.proxy_port)
+        self.live
+            .as_ref()
+            .map(|l| &l.engine)
+            .or(self.standby.as_ref())
+            .and_then(|e| e.proxy_port)
     }
     fn proxy_report(&self) -> Option<&ProxyReport> {
         self.proxy_report
@@ -250,7 +269,12 @@ impl Inner {
             self.proxy_report = Some(report);
         }
         let worker = self.proxy_report().filter(|r| !r.finished).map(|r| r.pid);
-        json!({"wanted":self.proxy_wanted(),"port":self.proxy_port(),"worker":worker})
+        let wanted = self.proxy_wanted();
+        let keep = wanted
+            && self.protection.ready()
+            && !self.protection.legacy
+            && kill::needs_proxy(&self.cfg);
+        json!({"wanted":wanted,"keepProxy":keep,"port":self.proxy_port(),"worker":worker})
     }
     fn log(&mut self, s: &str) {
         self.logs.insert(0, json!({"time":now(),"text":s}));
@@ -271,7 +295,16 @@ impl Inner {
         self.notices = None;
         self.stop_engine()
     }
+    fn stop_standby(&mut self) {
+        self.guard_starting = false;
+        self.guard_retry = 0;
+        self.guard_error = None;
+        if let Some(engine) = self.standby.take() {
+            engine.stop();
+        }
+    }
     fn stop_engine(&mut self) {
+        self.stop_standby();
         self.serial += 1;
         self.retry = 0;
         self.wanted = false;
@@ -289,7 +322,10 @@ impl Inner {
         let mut v = self.visible.clone();
         self.protection.apply(&mut v);
         v["killReady"] = json!(self.protection.ready());
-        v["killError"] = json!(self.protection.error);
+        v["killError"] = json!(self.protection.error.as_ref().or(self.guard_error.as_ref()));
+        v["killRoutingPending"] =
+            json!(kill::split(&v) && self.live.is_none() && self.standby.is_none());
+        v["proxyWanted"] = json!(self.proxy_wanted());
         let snap = self
             .live
             .as_ref()
@@ -360,6 +396,12 @@ impl Service {
             serial: 0,
             wanted: false,
             live: None,
+            standby: None,
+            guard_starting: false,
+            guard_retry: 0,
+            guard_error: None,
+            closing: false,
+            uninstall_until: 0,
             pending: V::Null,
             pings: json!({}),
             logs: vec![],
@@ -405,6 +447,17 @@ impl Service {
         if enabled && i.protection.ready() && kill::verify().is_ok() {
             return Ok(i.state());
         }
+        let legacy = enabled && i.protection.enabled && i.protection.legacy;
+        if enabled {
+            let mut cfg = i.cfg.clone();
+            Protection {
+                enabled,
+                legacy,
+                error: None,
+            }
+            .apply(&mut cfg);
+            self.validate_policy(&cfg)?;
+        }
         let resume = i.wanted;
         let marker = self.marker();
         // Install the complete deny policy *before* touching any live route.
@@ -416,6 +469,7 @@ impl Service {
                     i.halt();
                     i.protection = Protection {
                         enabled: true,
+                        legacy: true,
                         error: Some(e.clone()),
                     };
                 } else {
@@ -430,25 +484,27 @@ impl Service {
         i.cancel_test();
         i.halt();
         let result = if enabled {
-            channel::atomic(&marker, &json!(true))
+            channel::atomic(&marker, &if legacy { json!(true) } else { json!("routes") })
         } else {
             kill::unlock(&marker)
         };
         if let Err(e) = result {
             i.protection = Protection {
                 enabled: true,
+                legacy: true,
                 error: Some(e.clone()),
             };
             return Err(e);
         }
         i.protection = Protection {
             enabled,
+            legacy,
             error: None,
         };
         i.log(if enabled {
-            "Kill Switch включён. Прямые маршруты приостановлены."
+            "Kill Switch включён для маршрутов «Через VPN»."
         } else {
-            "Kill Switch выключен. Прежние маршруты восстановлены."
+            "Kill Switch выключен."
         });
         if resume {
             self.run(&mut i);
@@ -494,6 +550,7 @@ impl Service {
 
     pub fn shutdown(&self) {
         let mut i = self.inner.lock().unwrap();
+        i.closing = true;
         i.cancel_test();
         i.halt()
     }
@@ -525,6 +582,8 @@ impl Service {
         let auto = cfg["auto"] == true;
         let allowed = ids(&cfg, auto);
         if allowed.is_empty() {
+            i.wanted = false;
+            i.retry = 0;
             i.no_nodes = true;
             i.pending = json!({"phase":"offline","reason":"Нет подходящих зарубежных серверов. Проверьте названия или отключите автоматизацию."});
             return;
@@ -542,6 +601,8 @@ impl Service {
         };
         let notices = i.notices.clone();
         i.serial += 1;
+        i.stop_standby();
+        i.uninstall_until = 0;
         i.wanted = true;
         i.no_nodes = false;
         i.retry = 0;
@@ -650,7 +711,28 @@ impl Service {
             }
         });
     }
-    fn commit(self: &Arc<Self>, mut next: V, reload: bool, connect: bool) -> R<()> {
+    fn validate_policy(&self, cfg: &V) -> R<()> {
+        if cfg["killSwitch"] == true && !kill::compatible(cfg) {
+            return Err(kill::CONFLICT.into());
+        }
+        if kill::split(cfg) {
+            Engine::validate_standby(&self.binary, cfg)?;
+        }
+        if servers(cfg).next().is_some() {
+            Engine::validate(&self.binary, cfg)?;
+        }
+        Ok(())
+    }
+    fn commit(self: &Arc<Self>, next: V, reload: bool, connect: bool) -> R<()> {
+        self.commit_policy(next, reload, connect, false)
+    }
+    fn commit_policy(
+        self: &Arc<Self>,
+        mut next: V,
+        reload: bool,
+        connect: bool,
+        migrate: bool,
+    ) -> R<()> {
         let all = ids(&next, false);
         if all.len() > 256 || list(&next["groups"]).len() > 50 {
             return Err("Лимит клиента — 256 серверов и 50 групп.".into());
@@ -658,13 +740,24 @@ impl Service {
         if !all.iter().any(|id| next["selectedId"] == id.as_str()) {
             next["selectedId"] = json!(all.first())
         }
-        if reload && !all.is_empty() {
+        if reload {
             let mut effective = next.clone();
-            self.inner.lock().unwrap().protection.apply(&mut effective);
-            Engine::validate(&self.binary, &effective)?
+            let mut protection = self.inner.lock().unwrap().protection.clone();
+            if migrate {
+                protection.legacy = false;
+            }
+            protection.apply(&mut effective);
+            self.validate_policy(&effective)?;
         }
+        // The old marker keeps all routes protected if the second write fails.
         channel::atomic(&self.file, &next)?;
+        if migrate {
+            channel::atomic(&self.marker(), &json!("routes"))?;
+        }
         let mut i = self.inner.lock().unwrap();
+        if migrate {
+            i.protection.legacy = false;
+        }
         let resume = i.no_nodes && next["auto"] == true;
         if reload {
             i.cancel_test();
@@ -705,7 +798,7 @@ impl Service {
         }
         let (mut cfg, wanted, active, strict) = {
             let i = self.inner.lock().unwrap();
-            if cmd != "stop" {
+            if !matches!(cmd, "stop" | "prepareUninstall") {
                 i.protection.check()?;
             }
             // A subscription is a website. Do not fetch it using the physical
@@ -742,8 +835,13 @@ impl Service {
                     self.run(&mut i)
                 }
             }
-            "stop" => {
+            "stop" | "prepareUninstall" => {
                 let mut i = self.inner.lock().unwrap();
+                if cmd == "prepareUninstall" {
+                    // Temporarily keep the entire policy closed while the
+                    // user's proxy is restored. Resume if uninstall failed.
+                    i.uninstall_until = now() + 12000;
+                }
                 i.halt();
                 i.log("Отключено вручную")
             }
@@ -782,25 +880,35 @@ impl Service {
                 {
                     return Err("Неверные параметры подключения.".into());
                 }
-                if strict {
-                    if !kill::compatible(&data)
-                        || data["defaultRoute"] != "vpn"
-                        || data["rules"] != cfg["rules"]
+                let legacy = strict && self.inner.lock().unwrap().protection.legacy;
+                let migrate = legacy && data["mode"] == "mixed";
+                if strict && !kill::compatible(&data) {
+                    return Err(kill::CONFLICT.into());
+                }
+                if legacy && !migrate {
+                    if data["rules"] != cfg["rules"] || data["defaultRoute"] != cfg["defaultRoute"]
                     {
                         return Err(kill::CONFLICT.into());
                     }
-                    // Save only controls the user could actually change.
-                    // Do not write the temporary overrides over split routes.
-                    if !(cfg["connection"] == "proxy" && data["connection"] == "both") {
-                        cfg["connection"] = data["connection"].clone();
-                    }
                 } else {
-                    for key in ["mode", "defaultRoute", "connection", "localDns"] {
-                        if let Some(value) = data.get(key) {
-                            cfg[key] = value.clone();
-                        }
-                    }
                     cfg["rules"] = sorted_rules(&data["rules"])?;
+                    for key in ["mode", "defaultRoute"] {
+                        cfg[key] = data[key].clone();
+                    }
+                }
+                // Forced settings belong to the running policy only.
+                if !strict {
+                    if let Some(dns) = data.get("localDns") {
+                        cfg["localDns"] = dns.clone();
+                    }
+                }
+                if let Some(connection) = data.get("connection") {
+                    if !(strict
+                        && connection == "both"
+                        && (cfg["connection"] == "proxy" || kill::needs_proxy(&data)))
+                    {
+                        cfg["connection"] = connection.clone();
+                    }
                 }
                 cfg["auto"] = data["auto"].clone();
                 if let Some(stack) = data.get("tunStack") {
@@ -810,7 +918,7 @@ impl Service {
                 if cfg["auto"] == false && active.is_string() {
                     cfg["selectedId"] = active
                 }
-                self.commit(cfg, true, wanted || !auto && data["auto"] == true)?;
+                self.commit_policy(cfg, true, wanted || !auto && data["auto"] == true, migrate)?;
                 self.inner.lock().unwrap().log("Настройки сохранены");
             }
             "import" => {
@@ -921,11 +1029,69 @@ impl Service {
             }
         });
     }
+    // The standby router has no functional exit or subscription secrets.
+    // It owns its own temporary WFP lease, never shared with a live session.
+    fn ensure_standby(self: &Arc<Self>, i: &mut Inner) {
+        if i.closing
+            || !i.protection.ready()
+            || i.live.is_some()
+            || i.guard_starting
+            || (i.wanted && i.retry == 0)
+            || i.uninstall_until > now()
+            || i.guard_retry > now()
+        {
+            return;
+        }
+        if let Some(router) = &i.standby {
+            if router.alive() {
+                return;
+            }
+            i.stop_standby();
+        }
+        if i.protection.legacy || !kill::has_direct_route(&i.cfg) {
+            return;
+        }
+        let cfg = i.effective();
+        let svc = self.clone();
+        let serial = i.serial;
+        i.guard_starting = true;
+        thread::spawn(move || {
+            let _launch = svc.launch.lock().unwrap();
+            let cancelled = || svc.inner.lock().unwrap().serial != serial;
+            if cancelled() {
+                return;
+            }
+            let result = Engine::standby(&svc.binary, &cfg, cancelled);
+            let mut i = svc.inner.lock().unwrap();
+            if i.serial != serial {
+                if let Ok(router) = result {
+                    router.stop();
+                }
+                return;
+            }
+            i.guard_starting = false;
+            match result {
+                Ok(router) => {
+                    i.standby = Some(router);
+                    i.guard_error = None;
+                    i.guard_retry = 0;
+                }
+                Err(reason) => {
+                    i.guard_retry = now() + 4000;
+                    if i.guard_error.is_none() {
+                        i.log("Не удалось запустить прямые маршруты. Повторяем попытку.");
+                    }
+                    i.guard_error = Some(reason);
+                }
+            }
+        });
+    }
     fn observe(self: &Arc<Self>) {
         let mut i = self.inner.lock().unwrap();
         if i.retry > 0 && now() >= i.retry && i.wanted {
             self.run(&mut i)
         }
+        self.ensure_standby(&mut i);
         let marker = i.live.as_ref().and_then(|l| {
             let s = l.monitor.snapshot();
             if i.direct() || s["phase"] == "offline" {
@@ -1045,6 +1211,7 @@ mod tests {
         let svc = Service::load(root.clone()).unwrap();
         svc.inner.lock().unwrap().protection = Protection {
             enabled: true,
+            legacy: true,
             error: None,
         };
         let active = svc.command("stop", V::Null).unwrap();
@@ -1061,7 +1228,7 @@ mod tests {
             ("mode", json!("mixed")),
             ("connection", json!("proxy")),
             ("localDns", json!(true)),
-            ("defaultRoute", json!("direct")),
+            ("defaultRoute", json!("vpn")),
             ("rules", json!([])),
         ] {
             let mut candidate = active.clone();
@@ -1085,6 +1252,68 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn legacy_to_selective_requires_valid_rules_and_keeps_site_proxy_on_stop() {
+        let Some(core) = std::env::var_os("SING_BOX") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::create_dir(root.join("core")).unwrap();
+        let exe = root.join("core/sing-box.exe");
+        fs::hard_link(&core, &exe)
+            .or_else(|_| fs::copy(&core, &exe).map(|_| ()))
+            .unwrap();
+        let mut saved = empty();
+        saved["defaultRoute"] = json!("direct");
+        saved["connection"] = json!("tun");
+        saved["localDns"] = json!(true);
+        saved["rules"] =
+            json!([{"kind":"site","action":"vpn","path":"https://youtube.com","youtube":true}]);
+        channel::atomic(&root.join("private/settings.json"), &saved).unwrap();
+        let svc = Service::load(root.clone()).unwrap();
+        channel::atomic(&svc.marker(), &json!(true)).unwrap();
+        svc.inner.lock().unwrap().protection = Protection {
+            enabled: true,
+            legacy: true,
+            error: None,
+        };
+        let mut next = svc.command("state", V::Null).unwrap();
+        assert_eq!(next["mode"], "vpn");
+        assert_eq!(next["killMigration"], true);
+        next["mode"] = json!("mixed");
+        assert!(svc.command("options", next.clone()).is_err());
+        assert_eq!(fs::read(svc.marker()).unwrap(), b"true");
+        next["connection"] = json!("both");
+        let applied = svc.command("options", next).unwrap();
+        assert_eq!(applied["mode"], "mixed");
+        assert_eq!(applied["killMigration"], false);
+        assert_eq!(applied["killRoutingPending"], true);
+        assert_eq!(applied["defaultRoute"], "direct");
+        assert_eq!(applied["connection"], "both");
+        assert_eq!(applied["localDns"], false);
+        assert_eq!(fs::read(svc.marker()).unwrap(), br#""routes""#);
+        let persisted: V = serde_json::from_slice(&fs::read(&svc.file).unwrap()).unwrap();
+        assert_eq!(persisted["connection"], "tun");
+        assert_eq!(persisted["localDns"], true);
+        let mut state = svc.command("stop", V::Null).unwrap();
+        assert_eq!(state["wanted"], false);
+        assert_eq!(state["proxyWanted"], true);
+        assert_eq!(svc.command("proxy", V::Null).unwrap()["keepProxy"], true);
+        state["rules"] = json!([]);
+        assert_eq!(
+            svc.command("options", state.clone()).unwrap_err(),
+            kill::CONFLICT
+        );
+        state["rules"] = json!([{"kind":"folder","path":"C:/apps","action":"vpn"}]);
+        state["connection"] = json!("tun");
+        let applied = svc.command("options", state).unwrap();
+        assert_eq!(applied["proxyWanted"], false);
+        assert_eq!(applied["killReady"], true);
+        assert_eq!(applied["rules"][0]["kind"], "folder");
+        svc.shutdown();
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn desktop_receives_automatic_events_over_local_ipc() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());

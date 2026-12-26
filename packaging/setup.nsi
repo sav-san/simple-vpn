@@ -3,7 +3,7 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.2.7"
+!define VERSION "0.2.8"
 !define RECOVERY_SHORTCUT "${APP} — Снять блокировку сети.lnk"
 ; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
@@ -21,7 +21,7 @@ InstallDir "$PROGRAMFILES64\${APP}"
 !define MUI_WELCOMEPAGE_TEXT "Установщик содержит все компоненты. Предыдущая версия не требуется. Для обновления закройте SimpleVPN через меню значка в трее. Подписки и правила сохранятся. VPN прервётся. Включённый Kill Switch останется активен. Без него трафик может идти напрямую.$\r$\n$\r$\nСлужба SimpleVPN работает с правами SYSTEM и запускается при загрузке Windows. Маршруты действуют для всего ПК. Управление доступно учётной записи, подтвердившей установку.$\r$\n$\r$\nТестовая версия для личного ПК."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "Откройте ${APP} через меню «Пуск». Если список пуст, добавьте серверы кнопкой «+». Для ручного подключения нажмите кнопку питания. Строгую защиту от утечек IP включайте в настройках. При включённом Kill Switch без VPN не будет доступа в интернет на всём ПК.$\r$\n$\r$\nДля аварийного отключения защиты выберите в меню «Пуск» пункт «${APP} — Снять блокировку сети»."
+!define MUI_FINISHPAGE_TEXT "Откройте ${APP} через меню «Пуск». Если список пуст, добавьте серверы кнопкой «+». Для ручного подключения нажмите кнопку питания. В настройках можно включить Kill Switch. При обрыве он блокирует маршруты «Через VPN». Прямые подключения используют ваш обычный IP.$\r$\n$\r$\nДля аварийного отключения защиты выберите в меню «Пуск» пункт «${APP} — Снять блокировку сети»."
 !insertmacro MUI_PAGE_FINISH
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "VPN отключится, Kill Switch будет снят. Трафик сможет идти напрямую. Приложение, служба, подписки и правила будут удалены."
 !insertmacro MUI_UNPAGE_CONFIRM

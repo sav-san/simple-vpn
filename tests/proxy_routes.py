@@ -108,12 +108,6 @@ def local_core(config, peers, waiting, simulate_tun=False):
                                         "server": LOCAL, "server_port": 1}
     config["route"].update(auto_detect_interface=False, find_process=False)
     simulate_browser(config["route"]["rules"])
-    # Send the VPN path through a real VLESS TCP hop. The simulated server
-    # forwards strictly to the recording proxy, without applying client rules.
-    config["inbounds"].append({"type": "vless", "tag": "remote", "listen": LOCAL,
-                               "listen_port": vless_port, "users": [{"uuid": USER}]})
-    config["route"]["rules"].insert(0, {"inbound": "remote", "action": "route",
-                                         "outbound": "capture"})
     for outbound in config["outbounds"]:
         tag = outbound["tag"]
         if tag == "fixture":
@@ -128,8 +122,26 @@ def local_core(config, peers, waiting, simulate_tun=False):
                 outbound["default"] = "fixture"
         else:
             assert outbound["type"] == "block"
-    config["outbounds"].append({"type": "http", "tag": "capture", "server": LOCAL,
-                                "server_port": peers["fixture"].server_address[1]})
+    with run_core(config, port):
+        yield port, adapter_port, vless_port
+
+
+def remote_core(port, peer):
+    # Independent VLESS exit. Stop and restart only this process to exercise
+    # a real outage while the client, selector and direct peer remain alive.
+    config = {
+        "log": {"level": "fatal"},
+        "inbounds": [{"type": "vless", "listen": LOCAL, "listen_port": port,
+                      "users": [{"uuid": USER}]}],
+        "outbounds": [{"type": "http", "tag": "capture", "server": LOCAL,
+                       "server_port": peer.server_address[1]}],
+        "route": {"final": "capture"},
+    }
+    return run_core(config, port)
+
+
+@contextmanager
+def run_core(config, port):
     with subprocess.Popen([sys.argv[1], "run", "-c", "stdin"], stdin=subprocess.PIPE) as core:
         try:
             core.stdin.write(json.dumps(config).encode())
@@ -143,7 +155,7 @@ def local_core(config, peers, waiting, simulate_tun=False):
                     if core.poll() is not None or time.monotonic() > deadline:
                         raise
                     time.sleep(0.03)
-            yield port, adapter_port
+            yield
         finally:
             core.terminate()
             try:
@@ -173,6 +185,23 @@ def probe(client, proxy, target, name, waiting=False):
                 raise
 
 
+def check_sites(sites, client, proxy, adapter, peers, offline):
+    for name, route in sites.items():
+        blocked = offline and route == "fixture"
+        for listener, target, sni in ((proxy, name + ":443", ALIAS), (adapter, None, name)):
+            # Use a different TLS server name in the CONNECT case, and only
+            # an IP destination for the simulated adapter (SNI decides).
+            before = [p.hits for p in peers.values()]
+            got = probe(client, listener, target, sni, blocked)
+            if blocked:
+                assert got is None, ("leaked request", name, got)
+                assert [p.hits for p in peers.values()] == before, ("unexpected dial", name)
+            else:
+                dest = target or ADAPTER_IP + ":443"
+                want = f"X-Route: {route} {dest}"
+                assert got == want, (name, target, got, want, offline)
+
+
 def main():
     cases = json.load(sys.stdin)
     with tempfile.TemporaryDirectory(prefix="simplevpn-proxy-") as directory:
@@ -192,30 +221,27 @@ def main():
                 stack.callback(peer.shutdown)
             for case in cases:
                 expected = case.get("expected")
-                waiting = expected == "WAIT"
+                standby = case.get("standby", False)
+                waiting = expected == "WAIT" or standby
                 sites = case.get("sites", {})
-                with local_core(case["config"], peers, waiting, bool(sites)) as (proxy, adapter):
-                    if sites:
-                        for name, route in sites.items():
-                            target = name + ":443"
-                            got = probe(client, proxy, target, ALIAS)
-                            want = f"X-Route: {route} {target}"
-                            assert got == want, ("CONNECT", name, got, want)
-                            got = probe(client, adapter, None, name)
-                            want = f"X-Route: {route} {ADAPTER_IP}:443"
-                            assert got == want, ("TLS", name, got, want)
-                        continue
-                    if waiting:
-                        hits = [p.hits for p in peers.values()]
-                        assert probe(client, proxy, HOST + ":443", HOST, True) is None
-                        assert [p.hits for p in peers.values()] == hits
-                        continue
-                    # Even a different TLS SNI must not rewrite the CONNECT target.
-                    for target, name in [(HOST + ":443", HOST), (HOST + ":8443", ALIAS),
-                                         ("192.0.2.1:443", HOST), ("[2001:db8::1]:443", HOST)]:
-                        got = probe(client, proxy, target, name)
-                        want = f"X-Route: {expected} {target}"
-                        assert got == want, (case["connection"], got, want)
+                with local_core(case["config"], peers, waiting, bool(sites)) as (proxy, adapter, port):
+                    with remote_core(port, peers["fixture"]):
+                        if sites:
+                            check_sites(sites, client, proxy, adapter, peers, offline=standby)
+                        elif waiting:
+                            hits = [p.hits for p in peers.values()]
+                            assert probe(client, proxy, HOST + ":443", HOST, True) is None
+                            assert [p.hits for p in peers.values()] == hits
+                        else:
+                            for target, name in [(HOST + ":443", HOST), (HOST + ":8443", ALIAS),
+                                                 ("192.0.2.1:443", HOST), ("[2001:db8::1]:443", HOST)]:
+                                got = probe(client, proxy, target, name)
+                                want = f"X-Route: {expected} {target}"
+                                assert got == want, (case["connection"], got, want)
+                    if case.get("outage"):
+                        check_sites(sites, client, proxy, adapter, peers, offline=True)
+                        with remote_core(port, peers["fixture"]):
+                            check_sites(sites, client, proxy, adapter, peers, offline=False)
 
 
 if __name__ == "__main__":

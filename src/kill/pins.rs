@@ -1,6 +1,6 @@
 //! Resolve only the VPN endpoints, once per engine launch. Use the same
 //! addresses for sing-box bootstrap and the temporary WFP exceptions. The
-//! browser's DNS stays on the separate protected transport through VPN.
+//! protected and direct DNS transports remain separate from endpoint pins.
 use crate::profiles;
 use reqwest::{blocking::Client, redirect::Policy};
 use serde_json::{json, Value};
@@ -213,12 +213,23 @@ fn prepare_with(
     }
     let servers = sing["dns"]["servers"].as_array().ok_or(INVALID)?;
     let probe = sing["inbounds"].as_array().ok_or(INVALID)?.is_empty();
+    let split_dns = matches!(servers.len(), 3 | 4)
+        && servers[2]["tag"] == "bypass-dns"
+        && servers[2]["type"] == "https"
+        && servers[2]["server"] == "1.1.1.1"
+        && (servers.len() == 3
+            || (servers[3]["tag"] == "site-ip" && servers[3]["type"] == "fakeip"))
+        && sing["outbounds"].as_array().is_some_and(|outs| {
+            outs.iter()
+                .any(|out| out["tag"] == "direct" && out["domain_resolver"] == "bypass-dns")
+        });
     if sing["route"]["default_domain_resolver"] != "bootstrap"
         || !servers.first().is_some_and(|s| s["tag"] == "bootstrap")
         || (probe && (servers.len() != 1 || sing["dns"]["final"] != "bootstrap"))
         || (!probe
-            && (servers.len() != 2
-                || sing["dns"]["final"] != "protected"
+            && ((servers.len() != 2 && !split_dns)
+                || (sing["dns"]["final"] != "protected"
+                    && !(split_dns && sing["dns"]["final"] == "bypass-dns"))
                 || servers[1]["tag"] != "protected"
                 || servers[1]["detour"] != "VPN"))
     {
@@ -319,6 +330,27 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn split_site_rules_survive_endpoint_pinning() {
+        let cfg = json!({"killSwitch":true,"mode":"mixed","defaultRoute":"direct","connection":"both","localDns":false,
+            "rules":[{"kind":"site","action":"vpn","path":"https://example.org"}],
+            "groups":[{"servers":[{"id":"one","outbound":{"type":"http","server":"node.example.org","server_port":444}}]}]});
+        let mut core = crate::config::build(&cfg, false, &["one".into()], 33422, "test").unwrap();
+        let routes = core["route"].clone();
+        let dns = core["dns"]["rules"].clone();
+        let endpoints = prepare_with(&mut core, &|| false, &|host, kind, _| {
+            assert_eq!(host, "node.example.org");
+            (kind == A).then(|| "1.0.0.1".parse().unwrap())
+        })
+        .unwrap();
+        assert_eq!(endpoints, ["1.0.0.1:444".parse().unwrap()].into());
+        assert_eq!(core["route"], routes);
+        assert_eq!(core["dns"]["rules"], dns);
+        assert_eq!(core["dns"]["servers"][0]["type"], "hosts");
+        assert_eq!(core["dns"]["servers"][1]["detour"], "VPN");
+        check(&core);
     }
 
     #[test]

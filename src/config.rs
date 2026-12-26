@@ -194,6 +194,30 @@ pub(crate) fn servers(cfg: &V) -> impl Iterator<Item = &V> {
         .flat_map(|g| g["servers"].as_array().into_iter().flatten())
 }
 
+/// Keep the same capture and rule ordering during a deliberate disconnect.
+/// No subscription credentials, real VPN outbounds or usable VPN exit are
+/// present. Even a selector change can only select another block.
+pub(crate) fn standby(cfg: &V, port: u16, secret: &str) -> Result<V, String> {
+    if !crate::kill::split(cfg) || !crate::kill::compatible(cfg) {
+        return Err(crate::kill::CONFLICT.into());
+    }
+    let mut policy = json!({"groups":[{"servers":[{"id":"guard","outbound":{"type":"block"}}]}]});
+    for key in [
+        "mode",
+        "rules",
+        "defaultRoute",
+        "killSwitch",
+        "connection",
+        "localDns",
+        "tunStack",
+    ] {
+        if let Some(value) = cfg.get(key) {
+            policy[key] = value.clone();
+        }
+    }
+    build(&policy, false, &["guard".to_owned()], port, secret)
+}
+
 /// During bootstrap only WAIT is selected. Probes can address a server directly
 /// without granting the selector permission to route traffic through it.
 pub(crate) fn build(
@@ -298,9 +322,23 @@ pub(crate) fn build(
             let sorted = sorted.as_array().unwrap();
             let (sites, programs) =
                 sorted.split_at(sorted.partition_point(|r| r["kind"] == "site"));
+            // The service downloads trusted subscriptions itself, outside
+            // WinINet. Its adapter traffic must not inherit a direct default
+            // or a conflicting domain exception during a refresh.
+            if crate::kill::split(cfg) {
+                rules.push(json!({"inbound":"adapter","process_name":["SimpleVPN.exe"],
+                    "action":"route","outbound":"VPN"}));
+            }
+            let start = rules.len();
             sites::routes(sites, capture.tun(), &mut rules);
-            find_process = !programs.is_empty();
+            find_process = !programs.is_empty() || crate::kill::split(cfg);
             rules.extend(programs.iter().map(process_rule));
+            if crate::kill::split(cfg) {
+                sites::guard(&mut dns, &mut rules, start, fallback, programs);
+                // After endpoint pinning bootstrap is hosts-only. Only the
+                // explicit direct outbound may resolve ordinary public names.
+                outbounds.last_mut().unwrap()["domain_resolver"] = json!("bypass-dns");
+            }
         }
     }
     let controller = format!("127.0.0.1:{port}");

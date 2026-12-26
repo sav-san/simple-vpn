@@ -254,7 +254,7 @@ impl Session {
                 ports = Some((kind, 0));
                 proto = Some(58);
             }
-            Action::Endpoint(dest, protocol) => {
+            Action::Endpoint(_, protocol) | Action::Routed(protocol) => {
                 if r.layer != Layer::Transport {
                     let owner = identity.ok_or(UNCONFIRMED)?;
                     add(
@@ -272,15 +272,17 @@ impl Session {
                         },
                     );
                 }
-                ip = Some((FWPM_CONDITION_IP_REMOTE_ADDRESS, dest.ip()));
                 proto = Some(protocol);
-                add(
-                    FWPM_CONDITION_IP_REMOTE_PORT,
-                    FWP_UINT16,
-                    Val {
-                        uint16: dest.port(),
-                    },
-                );
+                if let Action::Endpoint(dest, _) = r.action {
+                    ip = Some((FWPM_CONDITION_IP_REMOTE_ADDRESS, dest.ip()));
+                    add(
+                        FWPM_CONDITION_IP_REMOTE_PORT,
+                        FWP_UINT16,
+                        Val {
+                            uint16: dest.port(),
+                        },
+                    );
+                }
             }
             Action::Tunnel(value) => {
                 luid = value;
@@ -503,6 +505,9 @@ fn windows_filter_plan_is_accepted_without_commit() {
     session.create().unwrap();
     for rule in baseline() {
         session.add(&rule, None).unwrap();
+    }
+    for rule in super::routed_egress() {
+        session.add(&rule, Some(&owner)).unwrap();
     }
     for layer in LAYERS {
         for v6 in [false, true] {

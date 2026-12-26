@@ -433,6 +433,12 @@ fn exercise_protection(render: bool) {
     state["started"] = json!(0);
     state["check"] = Value::Null;
     app.frame(&state, &data, vec![], render.then_some("-KillBlocked"));
+    state["mode"] = json!("mixed");
+    state["defaultRoute"] = json!("direct");
+    state["rules"] = json!([{"kind":"site","path":"https://youtube.com","youtube":true,"action":"vpn"},
+        {"kind":"folder","path":r"C:\Apps\Chat","action":"vpn"}]);
+    app.frame(&state, &data, vec![], None);
+    app.frame(&state, &data, vec![], render.then_some("-KillSelective"));
     app.click(&state, &data, switch);
     assert_eq!(app.protection_requests.len(), 1);
     let ok = modal_button(&app, "killOff", true);
