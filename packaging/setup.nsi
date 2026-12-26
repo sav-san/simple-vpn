@@ -3,13 +3,12 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.2.6"
+!define VERSION "0.2.7"
 !define RECOVERY_SHORTCUT "${APP} — Снять блокировку сети.lnk"
 ; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
 Var PreviousExe
 Var LegacyTask
-Var PriorVersion
 Var NativeUpgrade
 Name "${APP}"
 OutFile "${BUILD}/${APP}-${VERSION}-x64-Setup.exe"
@@ -19,7 +18,7 @@ AllowSkipFiles off
 InstallDir "$PROGRAMFILES64\${APP}"
 !define MUI_ICON "..\app.ico"
 !define MUI_UNICON "..\app.ico"
-!define MUI_WELCOMEPAGE_TEXT "Перед обновлением закройте приложение через меню значка в трее. Подписки и правила сохранятся. VPN прервётся. Включённый Kill Switch останется активен. Без него трафик может идти напрямую.$\r$\n$\r$\nСлужба SimpleVPN работает с правами SYSTEM и запускается при загрузке Windows. Маршруты действуют для всего ПК. Управление доступно учётной записи, подтвердившей установку.$\r$\n$\r$\nТестовая версия для личного ПК."
+!define MUI_WELCOMEPAGE_TEXT "Установщик содержит все компоненты. Предыдущая версия не требуется. Для обновления закройте SimpleVPN через меню значка в трее. Подписки и правила сохранятся. VPN прервётся. Включённый Kill Switch останется активен. Без него трафик может идти напрямую.$\r$\n$\r$\nСлужба SimpleVPN работает с правами SYSTEM и запускается при загрузке Windows. Маршруты действуют для всего ПК. Управление доступно учётной записи, подтвердившей установку.$\r$\n$\r$\nТестовая версия для личного ПК."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TEXT "Откройте ${APP} через меню «Пуск». Если список пуст, добавьте серверы кнопкой «+». Для ручного подключения нажмите кнопку питания. Строгую защиту от утечек IP включайте в настройках. При включённом Kill Switch без VPN не будет доступа в интернет на всём ПК.$\r$\n$\r$\nДля аварийного отключения защиты выберите в меню «Пуск» пункт «${APP} — Снять блокировку сети»."
@@ -36,58 +35,73 @@ Function .onInit
   ${EndIf}
   SetRegView 64
   StrCpy $INSTDIR "$PROGRAMFILES64\${APP}"
-  ReadRegStr $PriorVersion HKLM "${UNKEY}" "DisplayVersion"
+  ; This is a full installer. DisplayVersion is informational only.
+  ; Detect an existing product by its fixed path and layout, never by release.
+  StrCpy $PreviousExe ""
+  StrCpy $NativeUpgrade ""
+  StrCpy $LegacyTask ""
   ReadRegStr $1 HKLM "${UNKEY}" "UninstallString"
-  ${If} $PriorVersion == ""
-    StrCmp $1 "" 0 unknown
-    IfFileExists "$INSTDIR\*.*" unknown
-    IfFileExists "$PROGRAMFILES64\VPN Tester\*.*" unknown
-    Goto ok
-  ${EndIf}
-  ; Accept only the two known Program Files layouts. No user-supplied path.
-  ${If} $1 == '"$PROGRAMFILES64\VPN Tester\Uninstall.exe"'
+  ReadRegStr $2 HKLM "SYSTEM\CurrentControlSet\Services\SimpleVPNNetwork" "ImagePath"
+  StrCmp $1 "" detect
+  StrCmp $1 '"$INSTDIR\Uninstall.exe"' detect
+  StrCmp $1 '"$PROGRAMFILES64\VPN Tester\Uninstall.exe"' detect unknown
+
+  detect:
+    ; An obsolete uninstall entry alone must not block a clean installation.
+    IfFileExists "$INSTDIR\*.*" existing
+    IfFileExists "$PROGRAMFILES64\VPN Tester\*.*" existing
+    StrCmp $2 "" ok unknown
+
+  existing:
+    ; Only select a fixed Program Files directory. Never run a registry path.
+    StrCmp $1 "" unknown
+    StrCmp $1 '"$INSTDIR\Uninstall.exe"' checkFiles
     StrCpy $INSTDIR "$PROGRAMFILES64\VPN Tester"
-  ${ElseIf} $1 != '"$INSTDIR\Uninstall.exe"'
-    Goto unknown
-  ${EndIf}
-  StrCpy $PreviousExe "$INSTDIR\${APP}.exe"
-  ${If} $PriorVersion == "0.1.0"
-  ${OrIf} $PriorVersion == "0.1.1"
-    StrCmp $INSTDIR "$PROGRAMFILES64\VPN Tester" 0 unknown
-    StrCpy $PreviousExe "$INSTDIR\VPN Tester.exe"
-    IfFileExists "$INSTDIR\${APP}.exe" unknown
-  ${ElseIf} $PriorVersion == "0.2.0"
-  ${OrIf} $PriorVersion == "0.2.1"
-  ${OrIf} $PriorVersion == "0.2.2"
-  ${OrIf} $PriorVersion == "0.2.3"
-  ${OrIf} $PriorVersion == "0.2.4"
-  ${OrIf} $PriorVersion == "${VERSION}"
-    ; Native upgrades and repairs both replace the existing Windows service.
+  checkFiles:
+    IfFileExists "$INSTDIR\Uninstall.previous.exe" interrupted
+    IfFileExists "$INSTDIR\SimpleVPN.previous.exe" interrupted
+    IfFileExists "$INSTDIR\agent\core.previous\*.*" interrupted
+    IfFileExists "$INSTDIR\Uninstall.exe" 0 incomplete
+    IfFileExists "$INSTDIR\agent\core\sing-box.exe" 0 incomplete
+    IfFileExists "$INSTDIR\agent\private\*.*" 0 incomplete
+    IfFileExists "$INSTDIR\agent\control\*.*" 0 incomplete
+    StrCpy $PreviousExe "$INSTDIR\${APP}.exe"
+    IfFileExists "$INSTDIR\VPN Tester.exe" tester
+    IfFileExists "$PreviousExe" 0 incomplete
+    ; A registered Rust service must point to this installation. The Rust
+    ; service manager rechecks its path before stopping it.
+    StrCmp $2 '"$PreviousExe" --service' native
+    StrCmp $2 '$PreviousExe --service' native
+    StrCmp $2 "" 0 unknown
+    ; Allow a repair when the service is missing but its control file remains.
+    IfFileExists "$INSTDIR\agent\control\session-v2.json" native legacy
+
+  native:
     StrCpy $NativeUpgrade "yes"
-  ${ElseIf} $PriorVersion != "0.1.2"
-    Goto unknown
-  ${EndIf}
-  IfFileExists "$INSTDIR\Uninstall.exe" 0 unknown
-  IfFileExists "$PreviousExe" 0 unknown
-  IfFileExists "$INSTDIR\agent\core\sing-box.exe" 0 unknown
-  IfFileExists "$INSTDIR\agent\private\*.*" 0 unknown
-  IfFileExists "$INSTDIR\agent\control\*.*" 0 unknown
-  IfFileExists "$INSTDIR\Uninstall.previous.exe" unknown
-  IfFileExists "$INSTDIR\SimpleVPN.previous.exe" unknown
-  IfFileExists "$INSTDIR\agent\core.previous\*.*" unknown
-  ${If} $NativeUpgrade != "yes"
-    IfFileExists "$INSTDIR\resources\app\package.json" 0 unknown
-    IfFileExists "$INSTDIR\agent\service.js" 0 unknown
-    IfFileExists "$INSTDIR\agent\node.exe" 0 unknown
-    ${If} $INSTDIR == "$PROGRAMFILES64\VPN Tester"
-      StrCpy $LegacyTask "VPN Tester - Network"
-    ${Else}
-      StrCpy $LegacyTask "SimpleVPN - Network"
-    ${EndIf}
-  ${EndIf}
-  Goto ok
+    Goto ok
+
+  tester:
+    StrCmp $INSTDIR "$PROGRAMFILES64\VPN Tester" 0 unknown
+    IfFileExists "$PreviousExe" unknown
+    StrCpy $PreviousExe "$INSTDIR\VPN Tester.exe"
+  legacy:
+    StrCmp $2 "" 0 unknown
+    IfFileExists "$INSTDIR\resources\app\package.json" 0 incomplete
+    IfFileExists "$INSTDIR\agent\service.js" 0 incomplete
+    IfFileExists "$INSTDIR\agent\node.exe" 0 incomplete
+    StrCpy $LegacyTask "SimpleVPN - Network"
+    StrCmp $INSTDIR "$PROGRAMFILES64\VPN Tester" 0 ok
+    StrCpy $LegacyTask "VPN Tester - Network"
+    Goto ok
+
+  incomplete:
+    MessageBox MB_ICONSTOP "Не найдены обязательные файлы или папки предыдущей установки SimpleVPN. Проверьте карантин антивируса. Файлы оставлены без изменений." /SD IDOK
+    Abort
+  interrupted:
+    MessageBox MB_ICONSTOP "В папке SimpleVPN остались резервные файлы предыдущего обновления (.previous). Не удаляйте их вручную. Файлы оставлены без изменений." /SD IDOK
+    Abort
   unknown:
-    MessageBox MB_ICONSTOP "Не удалось подтвердить предыдущую установку. Файлы оставлены без изменений." /SD IDOK
+    MessageBox MB_ICONSTOP "Не удалось подтвердить расположение или регистрацию предыдущей установки SimpleVPN. Файлы оставлены без изменений." /SD IDOK
     Abort
   ok:
 FunctionEnd
@@ -294,7 +308,7 @@ Section
     Delete "$INSTDIR\Uninstall.next.exe"
     Delete "$INSTDIR\SimpleVPN.next.exe"
     RMDir /r "$INSTDIR\agent\core.next"
-    ${If} $PriorVersion == ""
+    ${If} $PreviousExe == ""
       ; Only clean our own fresh payload. Never remove any user settings.
       Delete "$INSTDIR\agent\control\session-v2.json"
       RMDir "$INSTDIR\agent\private"
