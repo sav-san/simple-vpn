@@ -490,6 +490,75 @@ fn adapter() -> Option<u64> {
     }
 }
 
+/// A standby TUN sends the service's own traffic to WAIT too. Select the
+/// source IPv4 address on the best remaining default route only for the
+/// short-lived, fixed-destination DNS bootstrap client. No system route or
+/// WFP rule is changed here. On Windows the default strong-host model
+/// constrains outbound traffic to the interface owning the bound address.
+pub(super) fn bootstrap_source() -> Option<IpAddr> {
+    use windows_sys::Win32::Networking::WinSock::SOCKADDR_INET;
+    let tunnel = adapter()?;
+    // SAFETY: IP Helper supplies the complete variable-length table. Only
+    // copy a chosen source address and release the table before returning.
+    unsafe {
+        let mut table = null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table) != NO_ERROR || table.is_null() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        let mut target: SOCKADDR_INET = zeroed();
+        target.Ipv4.sin_family = AF_INET;
+        target.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+        let source = rows
+            .iter()
+            .filter_map(|row| {
+                if row.DestinationPrefix.PrefixLength != 0
+                    || row.Loopback != 0
+                    || row.InterfaceLuid.Value == tunnel
+                {
+                    return None;
+                }
+                let mut nic: MIB_IPINTERFACE_ROW = zeroed();
+                nic.Family = AF_INET;
+                nic.InterfaceLuid = row.InterfaceLuid;
+                if GetIpInterfaceEntry(&mut nic) != NO_ERROR
+                    || nic.Connected == 0
+                    || nic.DisableDefaultRoutes != 0
+                {
+                    return None;
+                }
+                let mut route = zeroed();
+                let mut addr: SOCKADDR_INET = zeroed();
+                if GetBestRoute2(
+                    &row.InterfaceLuid,
+                    0,
+                    null(),
+                    &target,
+                    0,
+                    &mut route,
+                    &mut addr,
+                ) != NO_ERROR
+                    || addr.si_family != AF_INET
+                    || route.InterfaceLuid.Value != row.InterfaceLuid.Value
+                {
+                    return None;
+                }
+                let ip = IpAddr::from(addr.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
+                if ip.is_unspecified() || ip.is_loopback() || ip == tunnel_ip(false) {
+                    return None;
+                }
+                Some((row.Metric.saturating_add(nic.Metric), ip))
+            })
+            .min()
+            .map(|(_, ip)| ip);
+        FreeMibTable(table.cast());
+        source
+    }
+}
+
 /// Windows-only smoke test of actual WFP condition compatibility. BFE never
 /// commits any of the test filters, even if a test assertion aborts.
 #[cfg(test)]

@@ -341,10 +341,15 @@ pub(crate) fn build(
             }
         }
     }
+    // A disconnected split Kill Switch keeps a separate TUN on WAIT. Bind
+    // the probe core's outbound dials just like a connected TUN, without
+    // creating a second adapter or a browser proxy. This includes the Xray
+    // uplink, which makes its physical connections through sing-box.
+    let detect_interface = capture.tun() && (!probe_only || crate::kill::split(cfg));
     let controller = format!("127.0.0.1:{port}");
     Ok(json!({
         "log":{"level":"warn"},"dns":dns,"inbounds":inbounds,"outbounds":outbounds,
-        "route":{"auto_detect_interface":!probe_only && capture.tun(),"default_domain_resolver":"bootstrap","find_process":find_process,"rules":rules,"final":tag(if mixed {fallback}else{mode})},
+        "route":{"auto_detect_interface":detect_interface,"default_domain_resolver":"bootstrap","find_process":find_process,"rules":rules,"final":tag(if mixed {fallback}else{mode})},
         "experimental":{"clash_api":{"external_controller":controller,"secret":secret,"access_control_allow_origin":[format!("http://{controller}")]}}
     }))
 }

@@ -152,8 +152,16 @@ struct Running {
     sing: Process,
 }
 
+#[cfg(not(test))]
 const PRIMARY: &str = "https://www.gstatic.com/generate_204";
+#[cfg(not(test))]
 const SECONDARY: &str = "https://cp.cloudflare.com/generate_204";
+
+// The loopback VLESS fixture terminates both HTTPS origins locally.
+#[cfg(test)]
+const PRIMARY: &str = "https://primary.test/generate_204";
+#[cfg(test)]
+const SECONDARY: &str = "https://alternate.test/generate_204";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Probe {

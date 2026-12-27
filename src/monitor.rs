@@ -25,6 +25,13 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Measurement {
+    Startup,
+    Recovery,
+    Manual,
+}
+
 trait Backend: Send + Sync {
     fn probe(&self, id: &str) -> i64;
     fn check(&self, id: &str, _alternate: bool) -> Probe {
@@ -315,7 +322,7 @@ impl Monitor {
             s.running = true;
             s.begin("startup");
         }
-        self.choose(None, 3);
+        self.choose(None, Measurement::Startup);
         self.state.lock().unwrap().finish();
         Ok(())
     }
@@ -379,7 +386,7 @@ impl Monitor {
             s.begin("all");
         }
         let ids = self.ids.iter().map(String::as_str).collect::<Vec<_>>();
-        let results = self.measure(&ids, 3);
+        let results = self.measure(&ids, Measurement::Manual);
         let mut s = self.state.lock().unwrap();
         if s.cancelled {
             return V::Null;
@@ -388,7 +395,7 @@ impl Monitor {
         json!(results)
     }
 
-    fn measure(&self, ids: &[&str], attempts: usize) -> HashMap<String, i64> {
+    fn measure(&self, ids: &[&str], mode: Measurement) -> HashMap<String, i64> {
         {
             let mut s = self.state.lock().unwrap();
             if s.cancelled {
@@ -399,9 +406,13 @@ impl Monitor {
         }
         let index = AtomicUsize::new(0);
         let measured = Mutex::new(HashMap::new());
+        // Limit the burst of handshakes on the shared uplink during recovery.
+        let (attempts, parallel) = if mode == Measurement::Recovery {
+            (1, 4)
+        } else {
+            (3, 8)
+        };
         std::thread::scope(|scope| {
-            // Limit the burst of handshakes on the shared uplink during recovery.
-            let parallel = if attempts == 1 { 4 } else { 8 };
             for _ in 0..ids.len().min(parallel) {
                 scope.spawn(|| {
                     while let Some(&id) = ids.get(index.fetch_add(1, Ordering::Relaxed)) {
@@ -410,8 +421,13 @@ impl Monitor {
                             if self.cancelled() {
                                 return;
                             }
-                            let ms = if attempts == 1 {
-                                match self.backend.check(id, false) {
+                            // If the usual origin cannot be reached, spend the
+                            // last manual attempt on a different HTTPS origin.
+                            // Both requests use this specific server, never DIRECT.
+                            let alternate =
+                                mode == Measurement::Manual && n == 2 && values.is_empty();
+                            let ms = if mode == Measurement::Recovery || alternate {
+                                match self.backend.check(id, alternate) {
                                     Probe::Reached(delay) => delay,
                                     _ => -1,
                                 }
@@ -421,14 +437,18 @@ impl Monitor {
                             if ms >= 0 {
                                 values.push(ms);
                             }
-                            if n == 1 && values.is_empty() {
+                            if mode == Measurement::Startup && n == 1 && values.is_empty() {
                                 break;
                             }
                         }
                         values.sort_unstable();
-                        // Two successes out of three are required at startup.
-                        // A single fresh observation is sufficient for failover.
-                        let delay = values.get(attempts / 2).copied().unwrap_or(-1);
+                        // One successful measurement is useful for display,
+                        // but is still insufficient for automatic startup.
+                        let delay = if mode == Measurement::Startup && values.len() < 2 {
+                            -1
+                        } else {
+                            values.get(values.len() / 2).copied().unwrap_or(-1)
+                        };
                         let mut s = self.state.lock().unwrap();
                         if s.cancelled {
                             return;
@@ -478,7 +498,7 @@ impl Monitor {
         true
     }
 
-    fn choose(self: &Arc<Self>, failed: Option<(&str, &Grace)>, attempts: usize) {
+    fn choose(self: &Arc<Self>, failed: Option<(&str, &Grace)>, mode: Measurement) {
         let reason = {
             let mut s = self.state.lock().unwrap();
             if s.cancelled {
@@ -529,7 +549,7 @@ impl Monitor {
                     continue;
                 }
                 let scan = Instant::now();
-                let results = self.measure(&tier, attempts);
+                let results = self.measure(&tier, mode);
                 if let Some((id, grace)) = failed {
                     if self.original_recovered(id, grace, scan.elapsed() >= Duration::from_secs(1))
                     {
@@ -753,7 +773,7 @@ impl Monitor {
         if let Some(id) = active {
             self.check_active(&id, grace.as_ref());
         } else {
-            self.choose(None, 1);
+            self.choose(None, Measurement::Recovery);
         }
         self.state.lock().unwrap().finish();
     }
@@ -793,7 +813,7 @@ impl Monitor {
                 if let Some(grace) = grace {
                     if self.auto {
                         drop(s);
-                        self.choose(Some((id, grace)), 1);
+                        self.choose(Some((id, grace)), Measurement::Recovery);
                         return;
                     }
                 } else if s.phase != "offline" {
@@ -1403,6 +1423,23 @@ mod tests {
         assert_eq!(m.snapshot()["phase"], "online");
         assert!(m.snapshot()["started"].as_u64().unwrap() > 0);
     }
+    #[test]
+    fn manual_test_reports_one_real_sample_without_weakening_auto_startup() {
+        let (f, tester) = fixture(false);
+        f.set("a", &[-1, 38, -1]);
+        f.set("b", &[-1, -1, 17]);
+        f.set("c", &[-1]);
+        assert_eq!(tester.test_all(), json!({"a":38,"b":17,"c":-1}));
+        assert_eq!(tester.snapshot()["phase"], "stopped");
+        assert!(f.selected.lock().unwrap().is_empty());
+        assert_eq!(f.calls.lock().unwrap().len(), 9);
+        let (f, auto) = fixture(true);
+        f.set("a", &[-1, 7, -1]);
+        f.set("b", &[-1, -1, 1]);
+        auto.start().unwrap();
+        assert_eq!(auto.snapshot()["activeId"], "c");
+    }
+
     #[test]
     fn separate_list_test_keeps_active_deadline_and_selection() {
         let (f, m) = fixture(true);

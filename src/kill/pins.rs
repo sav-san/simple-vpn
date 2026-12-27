@@ -90,7 +90,12 @@ fn answer(reply: &Value, name: &str, kind: u64) -> Option<IpAddr> {
 }
 
 fn client() -> Option<Client> {
-    Client::builder()
+    let builder = Client::builder();
+    // Only the pinned resolver needs this binding. In particular, never
+    // attach it to the subscription, website or latency-test HTTP clients.
+    #[cfg(windows)]
+    let builder = builder.local_address(super::wfp::bootstrap_source());
+    builder
         .https_only(true)
         .no_proxy()
         .redirect(Policy::none())

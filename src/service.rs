@@ -1,5 +1,7 @@
 //! Single owner of the persisted 0.1.2 profile store. Mutations are serialized,
 //! but the UI can always poll a snapshot while a probe or import is running.
+#[cfg(all(test, not(windows)))]
+mod manual_test;
 mod refresh;
 use crate::{
     channel,
@@ -354,7 +356,11 @@ impl Inner {
         v["pings"] = pings;
         v["test"] = self.test_status.clone();
         if let Some(t) = &self.test {
-            v["test"]["done"] = t.snapshot()["check"]["done"].clone();
+            // The test monitor is independent of the connected session. Expose
+            // completed rows immediately, even when there is no live monitor.
+            let progress = t.snapshot();
+            v["test"]["done"] = progress["check"]["done"].clone();
+            merge(&mut v["pings"], &progress["pings"]);
         }
         v["wanted"] = json!(self.wanted);
         let worker = self.proxy_report();
@@ -694,11 +700,12 @@ impl Service {
                 })
             }) {
                 Ok(v) => v,
-                Err(_) => {
+                Err(reason) => {
                     let mut i = svc.inner.lock().unwrap();
                     if id == i.test_id {
                         i.test_status["finished"] = json!(now());
-                        i.test_status["error"] = json!("Проверка прервана")
+                        i.test_status["error"] = json!("Тест не запустился");
+                        i.log(&format!("Тест пинга · {reason}"));
                     }
                     return;
                 }
@@ -721,6 +728,12 @@ impl Service {
                 return;
             }
             if engine.alive() {
+                if results.as_object().is_some_and(|pings| {
+                    !pings.is_empty() && pings.values().all(|ms| ms.as_i64().is_some_and(|v| v < 0))
+                }) {
+                    i.test_status["error"] = json!("Нет ответа от серверов");
+                    i.log("Тест пинга · Ни один сервер не ответил на проверку HTTPS.");
+                }
                 merge(&mut i.pings, &results);
                 if let Some(l) = &i.live {
                     l.monitor.use_measurements(&results)

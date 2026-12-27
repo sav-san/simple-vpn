@@ -250,3 +250,30 @@ fn selective_dns_and_standby_keep_site_rules_without_real_exits() {
         .unwrap();
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn disconnected_probes_do_not_reenter_the_standby_tun() {
+    let mut cfg = profile();
+    cfg["localDns"] = json!(false);
+    cfg["killSwitch"] = json!(true);
+    for mode in ["tun", "both"] {
+        cfg["connection"] = json!(mode);
+        for fallback in ["direct", "vpn"] {
+            cfg["defaultRoute"] = json!(fallback);
+            let standby = standby(&cfg, 1235, "test").unwrap();
+            let probe = generated(&cfg, true);
+            assert!(standby["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["type"] == "tun"));
+            assert_eq!(standby["outbounds"][0]["default"], "WAIT");
+            assert_eq!(probe["route"]["auto_detect_interface"], true);
+            assert_eq!(probe["inbounds"], json!([]));
+            assert_eq!(probe["route"]["rules"], json!([]));
+            assert_eq!(probe["outbounds"][0]["default"], "WAIT");
+            assert_eq!(probe["dns"]["final"], "bootstrap");
+            check_core(&probe, "disconnected split KS probe");
+        }
+    }
+}

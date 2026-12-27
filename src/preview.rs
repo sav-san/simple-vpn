@@ -387,6 +387,72 @@ fn priorities_preview() {
 }
 
 #[test]
+fn manual_ping_shows_partial_and_final_results_while_vpn_is_off() {
+    let assert_row = |app: &Preview, server: &str, result: &str| {
+        let name = app.center(server);
+        let ping = app.center(result);
+        assert!(
+            ping.x > name.x && (ping.y - name.y).abs() < 20.,
+            "{server}: {result}"
+        );
+    };
+    for auto in [false, true] {
+        for protected in [false, true] {
+            let now = crate::now();
+            let mut state = fixture(now);
+            state["groups"][0]["servers"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(3);
+            state["auto"] = json!(auto);
+            state["killSwitch"] = json!(protected);
+            state["killReady"] = json!(protected);
+            state["wanted"] = json!(false);
+            state["activeId"] = Value::Null;
+            if auto {
+                state["selectedId"] = Value::Null;
+            }
+            state["phase"] = json!("stopped");
+            state["started"] = json!(0);
+            state["check"] = Value::Null;
+            state["pings"] = json!({});
+            let mut app = Preview::default();
+            app.frame(&state, &Value::Null, vec![], None);
+            app.center("Отключено");
+            app.click_label(&state, "Тест пинга");
+            assert_eq!(app.actions, ["test"], "auto={auto}, killSwitch={protected}");
+
+            state["test"] = json!({"started":now-1000,"total":3,"done":1});
+            state["pings"]["s1"] = json!(37);
+            app.frame(&state, &Value::Null, vec![], None);
+            assert_row(&app, "Sweden", "37 мс");
+            app.click_label(&state, "Проверка пинга · 1 / 3");
+            assert_eq!(
+                app.actions,
+                ["test"],
+                "a running test must not start another"
+            );
+
+            state["test"]["done"] = json!(3);
+            state["test"]["finished"] = json!(now);
+            state["pings"]["s0"] = json!(24);
+            state["pings"]["s2"] = json!(-1);
+            app.frame(&state, &Value::Null, vec![], None);
+            app.center("Отключено");
+            assert_row(&app, "Sweden", "37 мс");
+            assert_row(&app, "Estonia", "—");
+            app.center("24 мс");
+            app.click_label(&state, "Тест пинга");
+            assert_eq!(
+                app.actions,
+                ["test", "test"],
+                "auto={auto}, killSwitch={protected}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unavailable_service_does_not_look_like_a_new_install() {
     let mut app = Preview::default();
     let data = Value::Null;
