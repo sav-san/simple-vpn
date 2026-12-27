@@ -300,6 +300,7 @@ pub struct Ui {
     sorted: bool,
     query: String,
     folded: HashSet<String>,
+    reveal_group: Option<String>,
     rule_groups: rules::Groups,
     dialog: &'static str,
     target: String,
@@ -370,7 +371,12 @@ impl Ui {
                 if cmd == "import" {
                     self.page = "servers";
                     self.query.clear();
-                    if let Some(g) = list(&data["groups"]).last() {
+                    self.expanded = false;
+                    if let Some(id) = data["existingGroupId"].as_str() {
+                        self.folded.remove(id);
+                        self.reveal_group = Some(id.to_owned());
+                        self.notify("Открыта сохранённая подписка");
+                    } else if let Some(g) = list(&data["groups"]).last() {
                         self.notify(format!(
                             "Добавлено серверов · {}",
                             list(&g["servers"]).len()
@@ -428,6 +434,8 @@ impl Ui {
                 Visuals::dark()
             });
         }
+        let waiting = !state["groups"].is_array()
+            || (list(&state["groups"]).is_empty() && !s(&state["disconnected"]).is_empty());
         CentralPanel::default()
             .frame(Frame::NONE.fill(t.base))
             .show(ctx, |ui| {
@@ -446,6 +454,16 @@ impl Ui {
                 let h = area.height();
                 let divider = (w * 0.534).round();
                 self.header(ui, t, w, h, send);
+                if waiting {
+                    self.loading(
+                        ui,
+                        area.center(),
+                        !s(&state["disconnected"]).is_empty(),
+                        t,
+                        send,
+                    );
+                    return;
+                }
                 let mut right = ui.new_child(UiBuilder::new().id_salt("right").max_rect(bounds(
                     divider,
                     30.,
@@ -520,10 +538,61 @@ impl Ui {
                     }
                 }
             });
-        if !self.dialog.is_empty() {
+        if !waiting && !self.dialog.is_empty() {
             self.draw_modal(ctx, state, t, send);
         }
     }
+    fn loading(
+        &self,
+        ui: &mut egui::Ui,
+        center: Pos2,
+        offline: bool,
+        t: Theme,
+        send: &mut SendAction<'_>,
+    ) {
+        if let Some(logo) = &self.logo {
+            ui.painter().image(
+                logo.id(),
+                Rect::from_center_size(center - vec2(0., 52.), Vec2::splat(32.)),
+                bounds(0., 0., 1., 1.),
+                Color32::WHITE,
+            );
+        }
+        let title = if offline {
+            "Нет связи со службой SimpleVPN"
+        } else {
+            "Загружаем список серверов…"
+        };
+        label(
+            ui.painter(),
+            center,
+            Align2::CENTER_CENTER,
+            title,
+            18.,
+            t.text,
+        );
+        if offline {
+            label(
+                ui.painter(),
+                center + vec2(0., 32.),
+                Align2::CENTER_CENTER,
+                "Повторяем подключение автоматически.",
+                13.,
+                t.muted,
+            );
+            if forms::button(
+                ui,
+                Rect::from_center_size(center + vec2(0., 86.), vec2(190., 38.)),
+                "Повторить сейчас",
+                "refresh",
+                "primary",
+                t,
+            ) {
+                send("state", V::Null);
+            }
+        }
+    }
+
     fn header(&self, ui: &mut egui::Ui, t: Theme, w: f32, h: f32, send: &mut SendAction<'_>) {
         let p = ui.painter().clone();
         p.rect_filled(bounds(0., 0., w, 30.), 0, t.gray(13, 238));
@@ -810,6 +879,10 @@ impl Ui {
                     found = true;
                     let closed = q.is_empty() && self.folded.contains(id);
                     let header = band(ui, 52.);
+                    if self.reveal_group.as_deref() == Some(id) {
+                        ui.scroll_to_rect(header, Some(Align::TOP));
+                        self.reveal_group = None;
+                    }
                     let remote = g["remote"] == true;
                     let p = ui.painter().clone();
                     p.rect_filled(

@@ -283,6 +283,61 @@ fn fixture(now: u64) -> Value {
 }
 
 #[test]
+fn unavailable_service_does_not_look_like_a_new_install() {
+    let mut app = Preview::default();
+    let data = Value::Null;
+    app.frame(&json!({}), &data, vec![], None);
+    app.center("Загружаем список серверов…");
+    assert!(!app.labels.iter().any(|(s, _)| s == "Добавить сервер"));
+
+    let offline = json!({"disconnected":"service unavailable"});
+    app.frame(&offline, &data, vec![], None);
+    app.center("Нет связи со службой SimpleVPN");
+    app.click_label(&offline, "Повторить сейчас");
+    assert_eq!(app.actions, ["state"]);
+
+    let mut saved = fixture(crate::now());
+    app.frame(&saved, &data, vec![], None);
+    app.center("Europe Network");
+    app.center("Sweden");
+    saved["disconnected"] = json!("service unavailable");
+    app.frame(&saved, &data, vec![], None);
+    app.center("Sweden");
+    app.center("Нет связи");
+    assert!(!app
+        .labels
+        .iter()
+        .any(|(s, _)| s == "Добавьте первый сервер"));
+
+    let empty = json!({"groups":[], "mode":"mixed","phase":"stopped","auto":false});
+    app.frame(&empty, &data, vec![], None);
+    app.center("Добавьте первый сервер");
+    app.center("Добавить сервер");
+}
+
+#[test]
+fn reimport_opens_the_saved_subscription_even_if_filtered_and_folded() {
+    let mut app = Preview::default();
+    let mut state = fixture(crate::now());
+    let data = Value::Null;
+    app.frame(&state, &data, vec![], None);
+    app.click_label(&state, "Europe Network");
+    assert!(!app.labels.iter().any(|(s, _)| s == "Sweden"));
+    app.click(&state, &data, pos2(140., 115.));
+    app.frame(&state, &data, vec![Event::Text("no match".into())], None);
+    app.frame(&state, &data, vec![], None);
+    app.center("Серверы не найдены");
+    app.click(&state, &data, pos2(32., 99.));
+    state["existingGroupId"] = json!("g0");
+    app.ui.receive("import", state.clone());
+    app.frame(&state, &data, vec![], None);
+    app.center("Открыта сохранённая подписка");
+    app.center("Europe Network");
+    app.center("Sweden");
+    assert!(app.actions.is_empty());
+}
+
+#[test]
 #[ignore = "software rasterization of the native UI, no desktop required"]
 fn preview() {
     let now = crate::now();

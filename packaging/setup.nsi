@@ -3,7 +3,10 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.2.11"
+!define VERSION "0.2.12"
+; Key the Shell icon by the first 12 hex digits of app.ico's SHA-256.
+; Explorer can cache an older executable icon even after the EXE is replaced.
+!define SHELL_ICON "${APP}-faba576997f4.ico"
 !define RECOVERY_SHORTCUT "${APP} — Снять блокировку сети.lnk"
 ; Preserve the product key for in-place upgrades.
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VPNTester"
@@ -127,7 +130,23 @@ FunctionEnd
   ${OrIf} $0 == '"$PreviousExe" -- "%1"'
     WriteRegStr HKLM "Software\Classes\${SCHEME}" "" "URL:${APP}"
     WriteRegStr HKLM "Software\Classes\${SCHEME}" "URL Protocol" ""
+    WriteRegStr HKLM "Software\Classes\${SCHEME}\DefaultIcon" "" '"$INSTDIR\${SHELL_ICON}",0'
     WriteRegStr HKLM "Software\Classes\${SCHEME}\shell\open\command" "" '"$INSTDIR\${APP}.exe" -- "%1"'
+  ${EndIf}
+!macroend
+
+!macro AppShortcut LINK ARGS
+  ; Overwrite the managed link in place, keeping its name and launch target.
+  ; Notify only the changed item (SHCNF_PATHW | SHCNF_FLUSHNOWAIT).
+  StrCpy $1 0x00000002 ; SHCNE_CREATE
+  IfFileExists "${LINK}" 0 +2
+    StrCpy $1 0x00002000 ; SHCNE_UPDATEITEM
+  ClearErrors
+  CreateShortcut "${LINK}" "$INSTDIR\${APP}.exe" "${ARGS}" "$INSTDIR\${SHELL_ICON}" 0
+  ${If} ${Errors}
+    DetailPrint "Не удалось обновить ярлык ${LINK}."
+  ${Else}
+    System::Call 'shell32::SHChangeNotify(i r1, i 0x3005, w "${LINK}", p 0)'
   ${EndIf}
 !macroend
 
@@ -155,6 +174,7 @@ Section
   ; Neither the private directory nor its settings are included in the payload.
   SetOutPath "$INSTDIR"
   File "/oname=SimpleVPN.next.exe" "${BUILD}/SimpleVPN.exe"
+  File "/oname=${SHELL_ICON}" "../app.ico"
   File "NOTICE.txt"
   File "${BUILD}/ThirdParty.txt"
   File "/oname=COPYING.txt" "../LICENSE"
@@ -265,11 +285,12 @@ Section
   ${EndIf}
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "${APP}"
   WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\${APP}.exe"
+  WriteRegStr HKLM "${UNKEY}" "DisplayIcon" '"$INSTDIR\${SHELL_ICON}",0'
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${APP}.exe"
-  CreateShortcut "$SMPROGRAMS\${RECOVERY_SHORTCUT}" "$INSTDIR\${APP}.exe" "--recover-network"
-  CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${APP}.exe"
+  System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x3005, w "$INSTDIR\${APP}.exe", p 0)'
+  !insertmacro AppShortcut "$SMPROGRAMS\${APP}.lnk" ""
+  !insertmacro AppShortcut "$SMPROGRAMS\${RECOVERY_SHORTCUT}" "--recover-network"
+  !insertmacro AppShortcut "$DESKTOP\${APP}.lnk" ""
   !insertmacro RegisterScheme simplevpn
   !insertmacro RegisterScheme vpntester
   ${If} $PreviousExe == "$INSTDIR\VPN Tester.exe"
@@ -316,6 +337,7 @@ Section
       Delete "$INSTDIR\agent\sing-box-v1.13.21-source.tar.gz"
       RMDir "$INSTDIR\agent"
       Delete "$INSTDIR\COPYING.txt"
+      Delete "$INSTDIR\${SHELL_ICON}"
       Delete "$INSTDIR\NOTICE.txt"
       Delete "$INSTDIR\ThirdParty.txt"
       Delete "$INSTDIR\flag-icons-LICENSE"

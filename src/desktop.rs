@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{channel as queue, Receiver, Sender},
+        mpsc::{channel as queue, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender},
         Arc,
     },
     thread,
@@ -22,8 +22,9 @@ use windows_sys::Win32::{
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            IsIconic, SetForegroundWindow, ShowWindowAsync, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-            SW_HIDE, SW_RESTORE, SW_SHOW, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+            IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindowAsync, SWP_NOACTIVATE,
+            SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOWPOS, WM_NCDESTROY,
+            WM_WINDOWPOSCHANGING,
         },
     },
 };
@@ -118,6 +119,7 @@ struct Window {
     hwnd: isize,
     ctx: egui::Context,
     tx: Sender<Event>,
+    refresh: SyncSender<()>,
 }
 fn login_worker(state: &V) -> bool {
     state["auto"] == true || (crate::kill::split(state) && crate::kill::needs_proxy(state))
@@ -144,6 +146,8 @@ impl Window {
     }
     fn show(&self) {
         HIDDEN.store(false, Ordering::Release);
+        // Wake a sleeping tray poll immediately. Multiple requests can share one read.
+        let _ = self.refresh.try_send(());
         unsafe {
             let h = self.hwnd as _;
             ShowWindowAsync(
@@ -171,6 +175,9 @@ impl Window {
                 !self.ctx.input(|i| i.viewport().maximized.unwrap_or(false)),
             )),
             "hide" => self.hide(),
+            "state" => {
+                let _ = self.refresh.try_send(());
+            }
             _ => {
                 let w = self.clone();
                 let command = cmd.to_string();
@@ -245,7 +252,8 @@ impl eframe::App for App {
                 }
                 "analytics" => self.stats = data,
                 "offline" => self.state["disconnected"] = data,
-                "state" => self.state = data,
+                "state" if data["groups"].is_array() => self.state = data,
+                "state" => self.state["disconnected"] = json!("Нет данных от службы SimpleVPN."),
                 other => {
                     if data["groups"].is_array() {
                         self.state = data.clone()
@@ -269,7 +277,7 @@ impl eframe::App for App {
 }
 // The service may still be starting when Windows processes the Run key.
 // A failed or outdated startup entry must never open the full desktop UI.
-fn tray_enabled() -> bool {
+fn tray_state() -> Option<V> {
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if let Ok(state) = action("state", V::Null) {
@@ -280,12 +288,14 @@ fn tray_enabled() -> bool {
                 if !enabled && state["proxyWanted"] == true {
                     let _ = crate::proxy_watch::ensure();
                 }
-                return enabled;
+                // Keep the entire public snapshot, including the saved server
+                // groups. While hidden we normally poll only the proxy worker.
+                return enabled.then_some(state);
             }
         }
         thread::sleep(Duration::from_secs(2));
     }
-    false
+    None
 }
 
 // Enqueue once per program launch, including a shortcut that activates
@@ -309,9 +319,16 @@ pub fn run() -> Result<()> {
     let tray_only = std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--tray");
-    if tray_only && !tray_enabled() {
-        return Ok(());
-    }
+    let initial_state = if tray_only {
+        let Some(state) = tray_state() else {
+            return Ok(());
+        };
+        state
+    } else {
+        // Missing groups means loading. Only an authoritative groups: []
+        // from the service means that this is a fresh installation.
+        json!({})
+    };
     let path =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?).join("SimpleVPN");
     fs::create_dir_all(&path)?;
@@ -385,10 +402,12 @@ pub fn run() -> Result<()> {
                 return Err("Windows only".into());
             };
             let (tx, rx) = queue();
+            let (refresh, wake) = sync_channel(1);
             let window = Window {
                 hwnd: hwnd.hwnd.get(),
                 ctx,
                 tx,
+                refresh,
             };
             if tray_only
                 && unsafe { SetWindowSubclass(window.hwnd as _, Some(start_hidden), 1, 0) } == 0
@@ -418,9 +437,15 @@ pub fn run() -> Result<()> {
             let stats = analytics.clone();
             thread::spawn(move || {
                 let mut last = 0;
+                let mut forced = false;
                 loop {
                     let mut wait = 750;
-                    if !HIDDEN.load(Ordering::Acquire) {
+                    // Windows can restore a window without going through the tray
+                    // handler. Never leave a visible window polling only proxy data.
+                    if forced
+                        || !HIDDEN.load(Ordering::Acquire)
+                        || unsafe { IsWindowVisible(poll.hwnd as _) != 0 }
+                    {
                         match action("state", V::Null) {
                             Ok(v) => {
                                 if ["check", "test"].iter().any(|k| {
@@ -450,14 +475,18 @@ pub fn run() -> Result<()> {
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(wait))
+                    forced = match wake.recv_timeout(Duration::from_millis(wait)) {
+                        Ok(()) => true,
+                        Err(RecvTimeoutError::Timeout) => false,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
                 }
             });
             Ok(Box::new(App {
                 window,
                 rx,
                 ui: Ui::default(),
-                state: json!({"groups":[],"rules":[],"auto":false,"mode":"mixed","defaultRoute":"vpn","phase":"stopped"}),
+                state: initial_state,
                 stats: json!({"samples":[],"events":[]}),
                 analytics,
                 _tray: tray,

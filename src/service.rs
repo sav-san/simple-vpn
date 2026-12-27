@@ -815,6 +815,19 @@ impl Service {
             if !matches!(cmd, "stop" | "prepareUninstall") {
                 i.protection.check()?;
             }
+            // Reopening an existing subscription is a local read, even while
+            // offline. Return its public ID only, never the saved URL.
+            if cmd == "import" {
+                let input = text(&data).trim();
+                if let Some(existing) = list(&i.cfg["groups"])
+                    .iter()
+                    .find(|g| !input.is_empty() && g["url"] == input)
+                {
+                    let mut state = i.state();
+                    state["existingGroupId"] = existing["id"].clone();
+                    return Ok(state);
+                }
+            }
             // A subscription is a website. Do not fetch it using the physical
             // interface when strict mode has no confirmed live VPN.
             let state = i.state();
@@ -942,12 +955,6 @@ impl Service {
             }
             "import" => {
                 let input = id.trim();
-                if list(&cfg["groups"])
-                    .iter()
-                    .any(|g| g["url"] == input && !input.is_empty())
-                {
-                    return Err("Подписка уже добавлена.".into());
-                }
                 let g = group(input, &V::Null)?;
                 let n = list(&g["servers"]).len();
                 cfg["groups"].as_array_mut().unwrap().push(g);

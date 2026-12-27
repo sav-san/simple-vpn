@@ -223,6 +223,37 @@ mod tests {
     }
 
     #[test]
+    fn importing_a_saved_url_returns_a_public_snapshot_without_fetch_or_restart() {
+        with_profile(|svc, _| {
+            let before = fs::read(&svc.file).unwrap();
+            let serial = {
+                let mut i = svc.inner.lock().unwrap();
+                // Downloading a new URL is forbidden with the Kill Switch offline.
+                i.protection.enabled = true;
+                i.serial
+            };
+            let state = svc
+                .command("import", json!("  https://provider.invalid/sub  "))
+                .unwrap();
+            assert_eq!(state["existingGroupId"], state["groups"][0]["id"]);
+            assert_eq!(state["groups"][0]["servers"][0]["name"], "Latvia");
+            assert_eq!(list(&state["groups"]).len(), 2);
+            assert!(!state.to_string().contains("provider.invalid"));
+            assert!(!state.to_string().contains("fake"));
+            assert!(svc
+                .command("state", V::Null)
+                .unwrap()
+                .get("existingGroupId")
+                .is_none());
+            assert!(svc
+                .command("import", json!("https://provider.invalid/new"))
+                .is_err());
+            assert_eq!(svc.inner.lock().unwrap().serial, serial);
+            assert_eq!(fs::read(&svc.file).unwrap(), before);
+        });
+    }
+
+    #[test]
     fn interval_is_validated_persisted_and_does_not_restart_the_service() {
         with_profile(|svc, root| {
             let state = svc.command("state", V::Null).unwrap();
