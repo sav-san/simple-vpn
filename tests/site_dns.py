@@ -73,7 +73,8 @@ def exercise(cfg, resolver, peer):
         listen=LOCAL, listen_port=dns_port, override_address=LOCAL, override_port=53)
     cfg["inbounds"].append(dict(type="socks", tag="adapter", listen=LOCAL, listen_port=socks_port))
     dest = peer.getsockname()[1]
-    with run_core(cfg, proxy_port):
+    # The proxy can be ready before the controller accepts requests.
+    with run_core(cfg, proxy_port, api_port, socks_port):
         api = HTTPConnection(LOCAL, api_port, timeout=3)
         api.request("GET", "/proxies/VPN", headers={"Authorization": "Bearer " + controller["secret"]})
         selector = json.load(api.getresponse())

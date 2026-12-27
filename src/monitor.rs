@@ -6,7 +6,7 @@ use crate::{
     priority::{Priorities, Priority},
 };
 use serde_json::{json, Value as V};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     mpsc, Arc, Mutex,
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONTROL_MS: u64 = 300_000;
 const CONFIRM_MS: u64 = 1000;
+const QUICK_MS: u64 = 1600;
+const PROBE_MS: u64 = 4200;
 const INITIAL_RETRY: u64 = 5000;
 const CANCELLED: &str = "Проверка прервана.";
 
@@ -32,14 +34,16 @@ enum Measurement {
     Manual,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    First,    // Active route, before the one-second grace period.
+    Confirm,  // Give a congested route a full timeout on its last chance.
+    Recovery, // Keep both probes short while measuring replacement routes.
+    Select,
+}
+
 trait Backend: Send + Sync {
-    fn probe(&self, id: &str) -> i64;
-    fn check(&self, id: &str, _alternate: bool) -> Probe {
-        match self.probe(id) {
-            delay if delay >= 0 => Probe::Reached(delay),
-            _ => Probe::Failed,
-        }
-    }
+    fn probe(&self, id: &str, alternate: bool, timeout: u64) -> Probe;
     fn downloads(&self, _id: &str) -> Option<Downloads> {
         None
     }
@@ -50,11 +54,8 @@ impl Backend for Engine {
     fn park(&self) {
         Engine::park(self);
     }
-    fn probe(&self, id: &str) -> i64 {
-        Engine::probe(self, id)
-    }
-    fn check(&self, id: &str, alternate: bool) -> Probe {
-        self.health(id, alternate)
+    fn probe(&self, id: &str, alternate: bool, timeout: u64) -> Probe {
+        Engine::probe(self, id, alternate, timeout)
     }
     fn downloads(&self, id: &str) -> Option<Downloads> {
         vpn_downloads(&self.connections().ok()?, id)
@@ -112,6 +113,7 @@ struct State {
     reason: &'static str,
     started: u64,
     pings: HashMap<String, i64>,
+    alternate: HashSet<String>,
     check: V,
     next_at: u64,
     retry: u64,
@@ -132,6 +134,7 @@ impl Default for State {
             reason: "",
             started: 0,
             pings: HashMap::new(),
+            alternate: HashSet::new(),
             check: V::Null,
             next_at: 0,
             retry: INITIAL_RETRY,
@@ -327,6 +330,49 @@ impl Monitor {
         Ok(())
     }
 
+    // Keep the successful origin per exit for this session. Named probes and
+    // selector readback use the same origin, always through their own route.
+    // Unknown controller responses cannot prove an outage.
+    fn verify(&self, id: &str, route: &str, kind: Check) -> Probe {
+        let (alternate, generation) = {
+            let s = self.state.lock().unwrap();
+            if s.cancelled {
+                return Probe::Unknown;
+            }
+            (s.alternate.contains(id), s.generation)
+        };
+        let timeout = if kind == Check::Select {
+            PROBE_MS
+        } else {
+            QUICK_MS
+        };
+        let first = self.backend.probe(route, alternate, timeout);
+        if first != Probe::Failed || kind == Check::First {
+            return first;
+        }
+        let current = |s: &State| !s.cancelled && s.generation == generation;
+        if !current(&self.state.lock().unwrap()) {
+            return Probe::Unknown;
+        }
+        let retry = if kind == Check::Recovery {
+            QUICK_MS
+        } else {
+            PROBE_MS
+        };
+        let result = self.backend.probe(route, !alternate, retry);
+        if matches!(result, Probe::Reached(_)) {
+            let mut s = self.state.lock().unwrap();
+            if current(&s) {
+                if alternate {
+                    s.alternate.remove(id);
+                } else {
+                    s.alternate.insert(id.to_owned());
+                }
+            }
+        }
+        result
+    }
+
     pub fn manual(&self, id: &str) -> Result<(), String> {
         if !self.ids.iter().any(|key| key == id) {
             return Err("Сервер не найден.".into());
@@ -346,7 +392,10 @@ impl Monitor {
             s.begin("manual");
             (guard, old)
         };
-        let delay = self.backend.probe(id);
+        let delay = match self.verify(id, id, Check::Select) {
+            Probe::Reached(ms) => ms,
+            _ => -1,
+        };
         let ok = delay >= 0 && self.activate(id, "Сервер выбран вручную", None);
         let mut s = self.state.lock().unwrap();
         if s.cancelled {
@@ -417,28 +466,33 @@ impl Monitor {
                 scope.spawn(|| {
                     while let Some(&id) = ids.get(index.fetch_add(1, Ordering::Relaxed)) {
                         let mut values = Vec::with_capacity(attempts);
+                        let mut alternate = false;
                         for n in 0..attempts {
                             if self.cancelled() {
                                 return;
                             }
-                            // If the usual origin cannot be reached, spend the
-                            // last manual attempt on a different HTTPS origin.
-                            // Both requests use this specific server, never DIRECT.
-                            let alternate =
-                                mode == Measurement::Manual && n == 2 && values.is_empty();
-                            let ms = if mode == Measurement::Recovery || alternate {
-                                match self.backend.check(id, alternate) {
-                                    Probe::Reached(delay) => delay,
-                                    _ => -1,
-                                }
+                            // Keep both primary attempts, even if the backup
+                            // origin is unavailable. Try the backup on the
+                            // last attempt if the primary never responded.
+                            alternate = n == 2 && values.is_empty();
+                            let result = if mode == Measurement::Recovery {
+                                self.verify(id, id, Check::Recovery)
                             } else {
-                                self.backend.probe(id)
+                                self.backend.probe(id, alternate, PROBE_MS)
                             };
-                            if ms >= 0 {
+                            if let Probe::Reached(ms) = result {
                                 values.push(ms);
                             }
-                            if mode == Measurement::Startup && n == 1 && values.is_empty() {
-                                break;
+                        }
+                        // A single reply is enough to display a manual ping.
+                        // Confirm a working backup once more for automatic
+                        // startup only. No fourth request on a dead route.
+                        if mode == Measurement::Startup && alternate && !values.is_empty() {
+                            if self.cancelled() {
+                                return;
+                            }
+                            if let Probe::Reached(ms) = self.backend.probe(id, true, PROBE_MS) {
+                                values.push(ms);
                             }
                         }
                         values.sort_unstable();
@@ -452,6 +506,9 @@ impl Monitor {
                         let mut s = self.state.lock().unwrap();
                         if s.cancelled {
                             return;
+                        }
+                        if alternate && delay >= 0 {
+                            s.alternate.insert(id.to_owned());
                         }
                         let mut results = measured.lock().unwrap();
                         results.insert(id.to_owned(), delay);
@@ -468,7 +525,9 @@ impl Monitor {
         if self.cancelled()
             || self
                 .backend
-                .select(id, &mut || self.backend.probe("VPN") >= 0)
+                .select(id, &mut || {
+                    matches!(self.verify(id, "VPN", Check::Select), Probe::Reached(_))
+                })
                 .is_err()
         {
             return false;
@@ -599,7 +658,7 @@ impl Monitor {
         // On a slow scan retry the current exit even if all apps are idle.
         let traffic = grace.recovered(&*self.backend, id);
         let delay = if !traffic && recheck && !self.cancelled() {
-            match self.backend.check(id, false) {
+            match self.verify(id, id, Check::Recovery) {
                 Probe::Reached(ms) => Some(ms),
                 _ => None,
             }
@@ -642,7 +701,7 @@ impl Monitor {
                 return false;
             }
             scan = Some(self.scan_backups(favorites, normal));
-            if let Probe::Reached(ms) = self.backend.check("VPN", false) {
+            if let Probe::Reached(ms) = self.verify(quick, "VPN", Check::Recovery) {
                 ping = Some(ms);
             }
             ping.is_some() && !self.cancelled()
@@ -730,7 +789,7 @@ impl Monitor {
                         return;
                     }
                 }
-                let delay = match monitor.backend.check(id, false) {
+                let delay = match monitor.verify(id, id, Check::Recovery) {
                     Probe::Reached(ms) => ms,
                     _ => -1,
                 };
@@ -789,11 +848,18 @@ impl Monitor {
         if recovered() {
             return online();
         }
-        let mut result = self.backend.check(id, false);
-        if result == Probe::Failed && grace.is_some() && !self.cancelled() {
-            // A single unreachable website must not rotate a working VPN.
-            result = self.backend.check(id, true);
-        }
+        // A pinned manual route remains selected while offline. Every
+        // recovery attempt must consider both origins even without a grace.
+        let confirm = grace.is_some() || self.state.lock().unwrap().phase == "offline";
+        let result = self.verify(
+            id,
+            id,
+            if confirm {
+                Check::Confirm
+            } else {
+                Check::First
+            },
+        );
         if !matches!(result, Probe::Reached(_)) && !self.cancelled() && recovered() {
             return online();
         }
@@ -856,18 +922,16 @@ mod tests {
         }
     }
     impl Backend for Fake {
-        fn probe(&self, id: &str) -> i64 {
+        fn probe(&self, id: &str, _: bool, _: u64) -> Probe {
             self.calls.lock().unwrap().push(id.into());
             let mut samples = self.samples.lock().unwrap();
             let values = samples.get_mut(id).unwrap();
-            if values.len() == 1 {
+            let result = if values.len() == 1 {
                 values[0]
             } else {
                 values.pop().unwrap()
-            }
-        }
-        fn check(&self, id: &str, _: bool) -> Probe {
-            match self.probe(id) {
+            };
+            match result {
                 -2 => Probe::Unknown,
                 -1 => Probe::Failed,
                 d => Probe::Reached(d),
@@ -992,7 +1056,7 @@ mod tests {
             resume: Mutex<mpsc::Receiver<()>>,
         }
         impl Backend for Delayed {
-            fn probe(&self, id: &str) -> i64 {
+            fn probe(&self, id: &str, alternate: bool, timeout: u64) -> Probe {
                 if id == "c" {
                     assert_eq!(*self.inner.selected.lock().unwrap(), ["a", "b"]);
                     self.started.send(()).unwrap();
@@ -1002,7 +1066,7 @@ mod tests {
                         .recv_timeout(Duration::from_secs(3))
                         .unwrap();
                 }
-                self.inner.probe(id)
+                self.inner.probe(id, alternate, timeout)
             }
             fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
                 self.inner.select(id, confirm)
@@ -1068,7 +1132,8 @@ mod tests {
         m.manual("a").unwrap();
         m.use_measurements(&json!({"c":-1,"d":400}));
         f.set("a", &[-1]);
-        f.set("VPN", &[-1, 50]);
+        // The first favorite fails both HTTPS origins.
+        f.set("VPN", &[-1, -1, 50]);
         due(&m);
         due(&m);
         assert_eq!(*f.selected.lock().unwrap(), ["a", "b", "c"]);
@@ -1108,8 +1173,8 @@ mod tests {
             resume: Mutex<mpsc::Receiver<()>>,
         }
         impl Backend for Paused {
-            fn probe(&self, _: &str) -> i64 {
-                10
+            fn probe(&self, _: &str, _: bool, _: u64) -> Probe {
+                Probe::Reached(10)
             }
             fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
                 let _ = confirm;
@@ -1348,11 +1413,11 @@ mod tests {
     fn slow_backup_scan_rechecks_an_idle_original_server() {
         struct SlowScan(Arc<Fake>);
         impl Backend for SlowScan {
-            fn probe(&self, id: &str) -> i64 {
+            fn probe(&self, id: &str, alternate: bool, timeout: u64) -> Probe {
                 if id == "b" {
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                self.0.probe(id)
+                self.0.probe(id, alternate, timeout)
             }
             fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
                 self.0.select(id, confirm)
@@ -1435,7 +1500,7 @@ mod tests {
         assert_eq!(f.calls.lock().unwrap().len(), 9);
         let (f, auto) = fixture(true);
         f.set("a", &[-1, 7, -1]);
-        f.set("b", &[-1, -1, 1]);
+        f.set("b", &[-1, -1, 1, -1]);
         auto.start().unwrap();
         assert_eq!(auto.snapshot()["activeId"], "c");
     }

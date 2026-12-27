@@ -337,12 +337,28 @@ fn configure(out: &mut Value, q: &Params, mode: &str) -> Option<()> {
     Some(())
 }
 
-fn id(text: &str) -> Option<&str> {
+fn id(text: &str) -> Option<String> {
     if !matches!(text.len(), 32 | 36) {
         return None;
     }
-    uuid::Uuid::parse_str(text).ok()?;
-    Some(text)
+    Some(uuid::Uuid::parse_str(text).ok()?.to_string())
+}
+
+// Older versions stored the provider's original UUID spelling. Match the
+// parser's representation without changing local IDs or case-sensitive secrets.
+pub(crate) fn normalize_saved_uuids(groups: &mut [Value]) {
+    for out in groups
+        .iter_mut()
+        .filter_map(|g| g.get_mut("servers")?.as_array_mut())
+        .flatten()
+        .filter_map(|s| s.get_mut("outbound"))
+    {
+        if matches!(out["type"].as_str(), Some("vless" | "vmess")) {
+            if let Some(uuid) = out["uuid"].as_str().and_then(id) {
+                out["uuid"] = Value::String(uuid);
+            }
+        }
+    }
 }
 
 fn vless(out: &mut Value, user: &str, q: &Params, mode: &str) -> Option<()> {
@@ -949,6 +965,23 @@ mod tests {
             "type":"none","tls":"tls","host":"example.net","path":"/app?ed=2048","aid":"0",
             "detour":"direct","tag":"vpn","certificate_path":"secret"});
         format!("vmess://{}", STANDARD_NO_PAD.encode(record.to_string()))
+    }
+
+    #[test]
+    fn normalize_only_recognized_uuid_fields() {
+        let upper = ID.to_ascii_uppercase();
+        let compact = upper.replace('-', "");
+        assert_eq!(id(&compact).as_deref(), Some(ID));
+        let mut saved = json!([{"servers":[
+            {"outbound":{"type":"vmess","uuid":compact}},
+            {"outbound":{"type":"vless","uuid":"Custom-Id"}},
+            {"outbound":{"type":"trojan","password":upper}},
+            {"outbound":{"type":"other","uuid":upper}}
+        ]}]);
+        let mut expected = saved.clone();
+        expected[0]["servers"][0]["outbound"]["uuid"] = json!(ID);
+        normalize_saved_uuids(saved.as_array_mut().unwrap());
+        assert_eq!(saved, expected);
     }
 
     #[test]

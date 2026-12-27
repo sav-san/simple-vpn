@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-pub(crate) const REFRESH_HOURS: [u64; 4] = [1, 2, 6, 24];
+pub(crate) const REFRESH_HOURS: [u64; 4] = [1, 2, 4, 6];
 type R<T> = Result<T, String>;
 fn text(v: &V) -> &str {
     v.as_str().unwrap_or_default()
@@ -106,16 +106,21 @@ fn routing_changed(old: &V, fresh: &V) -> bool {
                 .is_none_or(|prev| prev["outbound"] != s["outbound"])
         })
 }
-// Versions before 0.2.4 ignored non-default REALITY spider paths in
-// links. Retain the selected endpoint on the first subscription refresh
-// only if the new list has an unambiguous match.
 fn refreshed_selection(old: &V, fresh: &V, selected: &V) -> V {
     let servers = list(&fresh["servers"]);
     let Some(prev) = list(&old["servers"]).iter().find(|s| s["id"] == *selected) else {
         return selected.clone();
     };
-    if servers.iter().any(|s| s["id"] == *selected)
-        || !prev["outbound"]["tls"]["reality"].is_object()
+    if servers.iter().any(|s| s["id"] == *selected) {
+        return selected.clone();
+    }
+    // Two old UUID spellings can now share a single exit.
+    if let Some(alias) = servers.iter().find(|s| s["outbound"] == prev["outbound"]) {
+        return alias["id"].clone();
+    }
+    // Versions before 0.2.4 ignored non-default REALITY spider paths.
+    // Keep that selection only when the new list has an unambiguous match.
+    if !prev["outbound"]["tls"]["reality"].is_object()
         || !prev["outbound"]["tls"]["reality"]["spider_x"].is_null()
     {
         return selected.clone();
@@ -157,9 +162,16 @@ fn group(input: &str, old: &V) -> R<V> {
         if !seen.insert(hash.clone()) {
             continue;
         }
+        // A legacy subscription may contain two spellings of one UUID.
+        // When those aliases collapse, never discard an explicit block.
         let previous = list(&old["servers"])
             .iter()
-            .find(|prev| prev["outbound"] == s["outbound"]);
+            .filter(|prev| prev["outbound"] == s["outbound"])
+            .min_by_key(|prev| match Priority::of(prev) {
+                Priority::Blocked => 0,
+                Priority::Favorite => 1,
+                Priority::Normal => 2,
+            });
         // Local priorities are merged at commit time, never from the provider.
         s["priority"] = json!(Priority::Normal.key());
         s["id"] = previous
@@ -215,6 +227,7 @@ struct Inner {
     signal: &'static str,
     no_nodes: bool,
     manual_next: Option<String>,
+    manual_switch: bool,
     inbox: Arc<Inbox>,
     notices: Option<Session>,
     proxy_report: Option<ProxyReport>,
@@ -313,6 +326,10 @@ impl Inner {
         self.notices = None;
         self.stop_engine()
     }
+    fn stop_manually(&mut self) {
+        self.halt();
+        self.log("Отключено вручную")
+    }
     fn stop_standby(&mut self) {
         self.guard_starting = false;
         self.guard_retry = 0;
@@ -407,6 +424,12 @@ impl Service {
             return Err("Неизвестный формат настроек.".into());
         }
         Connection::read(&cfg)?;
+        profiles::normalize_saved_uuids(cfg["groups"].as_array_mut().unwrap());
+        // Keep the least frequent schedule on upgrade. Persist it with the
+        // next ordinary settings change, never during installer validation.
+        if cfg["refreshHours"] == 24 {
+            cfg["refreshHours"] = json!(6);
+        }
         // Drop the abandoned 0.2.2 site list on the next settings write.
         if let Some(obj) = cfg.as_object_mut() {
             obj.remove("httpsHosts");
@@ -439,6 +462,7 @@ impl Service {
             signal: "",
             no_nodes: false,
             manual_next: None,
+            manual_switch: false,
             inbox: Arc::default(),
             notices: None,
             proxy_report: None,
@@ -832,10 +856,18 @@ impl Service {
         if cmd == "analytics" {
             return Ok(self.traffic.lock().unwrap().snapshot());
         }
-        let _gate = self
-            .commands
-            .try_lock()
-            .map_err(|_| "Дождитесь завершения операции.")?;
+        let Ok(_gate) = self.commands.try_lock() else {
+            // A live manual switch owns the command gate while testing the
+            // candidate. Stop may cancel that probe, never a policy write.
+            if cmd == "stop" {
+                let mut i = self.inner.lock().unwrap();
+                if i.manual_switch {
+                    i.stop_manually();
+                    return Ok(i.state());
+                }
+            }
+            return Err("Дождитесь завершения операции.".into());
+        };
         if cmd == "killSwitch" {
             return self.set_protection(data.as_bool().ok_or("Неверное состояние Kill Switch.")?);
         }
@@ -898,8 +930,7 @@ impl Service {
                     // user's proxy is restored. Resume if uninstall failed.
                     i.uninstall_until = now() + 12000;
                 }
-                i.halt();
-                i.log("Отключено вручную")
+                i.stop_manually()
             }
             "test" => self.test(&mut self.inner.lock().unwrap()),
             "priority" => {
@@ -932,21 +963,31 @@ impl Service {
                     return Err("Сервер не найден.".into());
                 }
                 if wanted {
-                    let m = self
-                        .inner
-                        .lock()
-                        .unwrap()
-                        .live
-                        .as_ref()
-                        .map(|l| l.monitor.clone())
-                        .ok_or("Идёт выбор сервера.")?;
-                    if matches!(
-                        text(&m.snapshot()["phase"]),
-                        "stopped" | "testing" | "switching"
-                    ) {
-                        return Err("Идёт выбор сервера.".into());
+                    let (monitor, serial) = {
+                        let mut i = self.inner.lock().unwrap();
+                        let monitor = i
+                            .live
+                            .as_ref()
+                            .map(|l| l.monitor.clone())
+                            .ok_or("Идёт выбор сервера.")?;
+                        if matches!(
+                            text(&monitor.snapshot()["phase"]),
+                            "stopped" | "testing" | "switching"
+                        ) {
+                            return Err("Идёт выбор сервера.".into());
+                        }
+                        i.manual_switch = true;
+                        (monitor, i.serial)
+                    };
+                    let result = monitor.manual(id);
+                    let mut i = self.inner.lock().unwrap();
+                    i.manual_switch = false;
+                    // Stop invalidates the session. A late success must not
+                    // save the candidate or replace the stopped UI snapshot.
+                    if i.serial != serial {
+                        return Ok(i.state());
                     }
-                    m.manual(id)?;
+                    result?;
                 }
                 cfg["selectedId"] = data.clone();
                 self.commit(cfg, false, wanted)?;

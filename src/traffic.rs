@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 const HOUR: u64 = 3_600_000;
 const PERIOD: u64 = 2_000;
 const IDLE_WINDOW_MS: u64 = 5 * 60_000;
-const IDLE_BYTES_PER_SECOND: u64 = 4 * 1024;
+// Match the binary units shown on the traffic charts.
+const IDLE_BYTES_PER_SECOND: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Bytes {
@@ -412,11 +413,11 @@ mod tests {
     fn refresh_requires_a_full_quiet_window_after_each_burst() {
         let mut history = Traffic::default();
         assert!(!history.idle_for_refresh(0, 0));
-        // Exactly 4 KiB/s combined, with a one-byte excess in one interval.
+        // Exactly 1 MiB/s combined, with a one-byte excess in one interval.
         let burst = IDLE_WINDOW_MS + PERIOD;
         for step in 0..=burst / PERIOD + IDLE_WINDOW_MS / PERIOD {
             let t = step * PERIOD;
-            let down = step * 4096;
+            let down = step * 1_048_576;
             let up = down + u64::from(t >= burst);
             history.record(t, nic(1, down, up), Strategy::Off, None, 0, None);
             assert_eq!(
@@ -429,6 +430,43 @@ mod tests {
         assert!(!history.idle_for_refresh(end, end));
         assert!(!history.idle_for_refresh(end - 1, 0));
         assert!(!history.idle_for_refresh(end + 2 * PERIOD, 0));
+    }
+
+    #[test]
+    fn refresh_counts_both_directions_on_all_adapters_without_adding_vpn_twice() {
+        let mut history = Traffic::default();
+        for step in 0..=IDLE_WINDOW_MS / PERIOD + 1 {
+            let t = step * PERIOD;
+            let seconds = t / 1000;
+            // The VPN is a subset of the first adapter. A direct upload on
+            // another adapter takes the whole PC just over the limit.
+            let vpn = totals(seconds * 700_000, 0);
+            let adapters = BTreeMap::from([
+                (
+                    1,
+                    Bytes {
+                        down: seconds * 800_000,
+                        up: 0,
+                    },
+                ),
+                (
+                    2,
+                    Bytes {
+                        down: 0,
+                        up: seconds * 200_000 + u64::from(t > IDLE_WINDOW_MS) * 100_000,
+                    },
+                ),
+            ]);
+            history.record(
+                t,
+                Some(adapters),
+                Strategy::All,
+                Some(&vpn),
+                1,
+                Some("exit"),
+            );
+            assert_eq!(history.idle_for_refresh(t, 0), t == IDLE_WINDOW_MS);
+        }
     }
 
     #[test]

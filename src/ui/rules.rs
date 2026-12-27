@@ -1,11 +1,38 @@
-//! Grouping is local to the view. Keep the service's complete rule array and
-//! original indices, even when only one section is expanded.
+//! Grouping is local to the view. Edit the complete rule array, even when
+//! only one section is expanded.
 use super::{
     forms::{button, choose},
     Ui, *,
 };
 use crate::config::YOUTUBE_DOMAINS;
 use std::{collections::BTreeSet, path::PathBuf};
+
+/// The service accepts a complete settings snapshot and can only apply one at
+/// a time. While it saves, merge subsequent edits into a single follow-up.
+#[derive(Default)]
+pub(super) struct Edits {
+    sent: Option<V>,
+    queued: Option<V>,
+}
+
+impl Edits {
+    pub(super) fn latest(&self) -> Option<&V> {
+        self.queued.as_ref().or(self.sent.as_ref())
+    }
+
+    pub(super) fn flush(&mut self, send: &mut SendAction<'_>) {
+        if self.sent.is_none() {
+            if let Some(next) = self.queued.take() {
+                self.sent = Some(next.clone());
+                send("options", next);
+            }
+        }
+    }
+
+    pub(super) fn acknowledge(&mut self) {
+        self.sent = None;
+    }
+}
 
 struct Section {
     kind: &'static str,
@@ -73,20 +100,23 @@ impl Groups {
 }
 
 impl Ui {
+    pub(super) fn save_routes(&mut self, next: V, send: &mut SendAction<'_>) {
+        self.pending = true;
+        self.edits.queued = (self.edits.sent.as_ref() != Some(&next)).then_some(next);
+        self.edits.flush(send);
+    }
+
     pub(super) fn routing_groups(
         &mut self,
         ui: &mut egui::Ui,
         state: &V,
+        rows: &[V],
         t: Theme,
         send: &mut SendAction<'_>,
     ) {
         const ROW: f32 = 64.;
-        let rules = list(&state["rules"]);
         for section in SECTIONS {
-            let entries = rules
-                .iter()
-                .enumerate()
-                .filter(|(_, rule)| rule["kind"] == section.kind);
+            let entries = rows.iter().filter(|rule| rule["kind"] == section.kind);
             let count = entries.clone().count();
             let header = band(ui, 48.);
             let hit = ui
@@ -129,7 +159,7 @@ impl Ui {
             }
 
             let mut top = header.bottom();
-            for (index, rule) in entries {
+            for rule in entries {
                 let row = bounds(panel.left(), top, panel.width(), ROW);
                 top += ROW;
                 if !ui.is_rect_visible(row) {
@@ -140,7 +170,7 @@ impl Ui {
                         .id_salt(("rule", section.kind, s(&rule["path"])))
                         .max_rect(row),
                 );
-                self.rule_row(&mut child, state, index, t, send);
+                self.rule_row(&mut child, state, rule, t, send);
             }
             let area = bounds(panel.left() + 12., top + 7., panel.width() - 24., 36.);
             let mut footer = ui.new_child(
@@ -178,12 +208,11 @@ impl Ui {
         &mut self,
         ui: &mut egui::Ui,
         state: &V,
-        index: usize,
+        rule: &V,
         t: Theme,
         send: &mut SendAction<'_>,
     ) {
         let rules = list(&state["rules"]);
-        let rule = &rules[index];
         let r = ui.max_rect();
         let path = s(&rule["path"]);
         let site = rule["kind"] == "site";
@@ -228,10 +257,22 @@ impl Ui {
                 hover.on_hover_text(path);
             }
         }
+        // Keep the last confirmed row positions until the reply. A previous
+        // removal can shift the draft indices or a poll can reorder the rows.
+        let Some(index) = rules.iter().position(|v| v["path"] == rule["path"]) else {
+            left(
+                p,
+                r.right_center() - vec2(155., 0.),
+                "Удаление…",
+                13.,
+                t.muted,
+            );
+            return;
+        };
         if let Some(route) = choose(
             ui,
             bounds(r.right() - 175., r.top() + 6., 128., 32.),
-            s(&rule["action"]),
+            s(&rules[index]["action"]),
             None,
             t,
         ) {

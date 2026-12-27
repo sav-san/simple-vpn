@@ -396,22 +396,14 @@ impl Engine {
     pub fn connections(&self) -> Result<V, String> {
         self.get("/connections", 1400)
     }
-    pub fn probe(&self, id: &str) -> i64 {
-        self.probe_url(id, PRIMARY)
+    pub(crate) fn probe(&self, id: &str, alternate: bool, timeout: u64) -> Probe {
+        self.check_url(id, if alternate { SECONDARY } else { PRIMARY }, timeout)
     }
+    #[cfg(test)]
     pub(crate) fn probe_url(&self, id: &str, url: &str) -> i64 {
         match self.check_url(id, url, 4200) {
             Probe::Reached(delay) => delay,
             _ => -1,
-        }
-    }
-    pub(crate) fn health(&self, id: &str, alternate: bool) -> Probe {
-        if alternate {
-            // Give a congested but working route the full normal timeout
-            // on its last chance before failover.
-            self.check_url(id, SECONDARY, 4200)
-        } else {
-            self.check_url(id, PRIMARY, 1600)
         }
     }
     pub(crate) fn check_url(&self, id: &str, url: &str, timeout: u64) -> Probe {

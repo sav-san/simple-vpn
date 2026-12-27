@@ -29,7 +29,7 @@ use windows_sys::Win32::{
     },
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-type Event = (String, V);
+type Event = (String, V, Instant);
 fn launch_url() -> V {
     for arg in std::env::args_os().skip(1) {
         let Ok(url) = url::Url::parse(&arg.to_string_lossy()) else {
@@ -126,7 +126,10 @@ fn login_worker(state: &V) -> bool {
 }
 
 impl Window {
-    fn event(&self, cmd: &str, mut v: V) {
+    fn event(&self, cmd: &str, v: V) {
+        self.reply(cmd, v, Instant::now());
+    }
+    fn reply(&self, cmd: &str, mut v: V, started: Instant) {
         if v["proxyWanted"] == true
             && matches!(v["connection"].as_str(), Some("both" | "proxy"))
             && v["proxyWorker"] != true
@@ -137,9 +140,9 @@ impl Window {
         let startup_error = matches!(cmd, "state" | "options" | "killSwitch")
             && v["auto"].is_boolean()
             && startup::sync(login_worker(&v)).is_err();
-        if self.tx.send((cmd.to_string(), v)).is_ok() {
+        if self.tx.send((cmd.to_string(), v, started)).is_ok() {
             if startup_error {
-                let _ = self.tx.send(("error".into(), json!("Не удалось настроить автозапуск значка и уведомлений. Проверьте параметры входа Windows.")));
+                let _ = self.tx.send(("error".into(), json!("Не удалось настроить автозапуск значка и уведомлений. Проверьте параметры входа Windows."), started));
             }
             self.ctx.request_repaint()
         }
@@ -181,9 +184,16 @@ impl Window {
             _ => {
                 let w = self.clone();
                 let command = cmd.to_string();
-                thread::spawn(move || match action(&command, data) {
-                    Ok(value) => w.event(&command, value),
-                    Err(e) => w.event("error", json!(e)),
+                thread::spawn(move || {
+                    let started = Instant::now();
+                    match action(&command, data) {
+                        Ok(value) => w.reply(&command, value, started),
+                        Err(e) if command == "options" => {
+                            w.event("optionsError", json!(e));
+                            let _ = w.refresh.try_send(());
+                        }
+                        Err(e) => w.event("error", json!(e)),
+                    }
                 });
             }
         }
@@ -236,6 +246,7 @@ struct App {
     rx: Receiver<Event>,
     ui: Ui,
     state: V,
+    saved_options: Option<Instant>,
     stats: V,
     analytics: Arc<AtomicBool>,
     _tray: tray_icon::TrayIcon,
@@ -243,7 +254,10 @@ struct App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        for (cmd, data) in self.rx.try_iter() {
+        for (cmd, data, started) in self.rx.try_iter() {
+            // A poll can start before a save and deliver its old rule list
+            // after the acknowledgement. Never use it as the next edit base.
+            let stale = self.saved_options.is_some_and(|saved| started < saved);
             match cmd.as_str() {
                 "quit" => {
                     self.quit = true;
@@ -251,12 +265,20 @@ impl eframe::App for App {
                     return;
                 }
                 "analytics" => self.stats = data,
+                "offline" | "state" if stale => continue,
                 "offline" => self.state["disconnected"] = data,
                 "state" if data["groups"].is_array() => self.state = data,
                 "state" => self.state["disconnected"] = json!("Нет данных от службы SimpleVPN."),
                 other => {
                     if data["groups"].is_array() {
-                        self.state = data.clone()
+                        if other == "options" {
+                            self.saved_options = Some(Instant::now());
+                            self.state = data.clone();
+                        } else if stale {
+                            let _ = self.window.refresh.try_send(());
+                        } else {
+                            self.state = data.clone();
+                        }
                     }
                     self.ui.receive(other, data)
                 }
@@ -446,6 +468,7 @@ pub fn run() -> Result<()> {
                         || !HIDDEN.load(Ordering::Acquire)
                         || unsafe { IsWindowVisible(poll.hwnd as _) != 0 }
                     {
+                        let started = Instant::now();
                         match action("state", V::Null) {
                             Ok(v) => {
                                 if ["check", "test"].iter().any(|k| {
@@ -453,9 +476,9 @@ pub fn run() -> Result<()> {
                                 }) {
                                     wait = 230
                                 }
-                                poll.event("state", v)
+                                poll.reply("state", v, started)
                             }
-                            Err(e) => poll.event("offline", json!(e)),
+                            Err(e) => poll.reply("offline", json!(e), started),
                         }
                         if stats.load(Ordering::Relaxed)
                             && crate::now().saturating_sub(last) >= 1900
@@ -483,6 +506,7 @@ pub fn run() -> Result<()> {
                 }
             });
             Ok(Box::new(App {
+                saved_options: None,
                 window,
                 rx,
                 ui: Ui::default(),

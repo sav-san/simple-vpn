@@ -141,20 +141,21 @@ def remote_core(port, peer):
 
 
 @contextmanager
-def run_core(config, port):
+def run_core(config, port, *additional_ports):
     with subprocess.Popen([sys.argv[1], "run", "-c", "stdin"], stdin=subprocess.PIPE) as core:
         try:
             core.stdin.write(json.dumps(config).encode())
             core.stdin.close()
             deadline = time.monotonic() + 4
-            while True:
-                try:
-                    with socket.create_connection((LOCAL, port), timeout=0.1):
-                        break
-                except OSError:
-                    if core.poll() is not None or time.monotonic() > deadline:
-                        raise
-                    time.sleep(0.03)
+            for listener in (port, *additional_ports):
+                while True:
+                    try:
+                        with socket.create_connection((LOCAL, listener), timeout=0.1):
+                            break
+                    except OSError:
+                        if core.poll() is not None or time.monotonic() > deadline:
+                            raise
+                        time.sleep(0.03)
             yield
         finally:
             core.terminate()

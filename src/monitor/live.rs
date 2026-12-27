@@ -5,19 +5,13 @@ use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 const URL: &str = "https://127.0.0.1:44543/generate_204";
+const ALTERNATE: &str = "https://127.0.0.1:44544/generate_204";
 
 struct Loopback(Arc<Engine>);
 impl Backend for Loopback {
-    fn probe(&self, id: &str) -> i64 {
-        self.0.probe_url(id, URL)
-    }
-    fn check(&self, id: &str, alternate: bool) -> Probe {
-        let url = if alternate {
-            "https://127.0.0.1:44544/generate_204"
-        } else {
-            URL
-        };
-        self.0.check_url(id, url, 1600)
+    fn probe(&self, id: &str, alternate: bool, timeout: u64) -> Probe {
+        self.0
+            .check_url(id, if alternate { ALTERNATE } else { URL }, timeout)
     }
     fn park(&self) {
         self.0.park()
@@ -50,11 +44,8 @@ impl Drop for Peers {
     }
 }
 
-#[test]
-fn sing_box_failover_and_recovery() {
-    let Some(core) = std::env::var_os("SING_BOX") else {
-        return;
-    };
+fn local_peers() -> Option<(Peers, Arc<Engine>, Vec<String>)> {
+    let core = std::env::var_os("SING_BOX")?;
     let mut child = Command::new("python3")
         .arg("tests/local_peers.py")
         .arg(core)
@@ -83,18 +74,28 @@ fn sing_box_failover_and_recovery() {
         || false,
     )
     .unwrap();
+    Some((peers, engine, ids))
+}
+
+fn check_due(monitor: &Arc<Monitor>) {
+    monitor.tick_at(
+        "",
+        monitor.snapshot()["check"]["nextAt"].as_u64().unwrap(),
+        Instant::now() + Duration::from_secs(2),
+    );
+}
+
+#[test]
+fn sing_box_failover_and_recovery() {
+    let Some((mut peers, engine, ids)) = local_peers() else {
+        return;
+    };
     let inbox = Arc::new(crate::notices::Inbox::default());
     let session = inbox.begin(ids.iter().map(|id| (id.clone(), format!("Node {id}"))));
     let monitor =
         Monitor::with_backend(Arc::new(Loopback(engine.clone())), ids, true, Some(session));
     let next = |ack: &V| inbox.next(ack, std::time::Duration::ZERO);
-    let due = || {
-        monitor.tick_at(
-            "",
-            monitor.snapshot()["check"]["nextAt"].as_u64().unwrap(),
-            Instant::now() + Duration::from_secs(2),
-        )
-    };
+    let due = || check_due(&monitor);
 
     monitor.start().unwrap();
     assert_eq!(monitor.snapshot()["activeId"], "fast");
@@ -192,6 +193,97 @@ fn sing_box_failover_and_recovery() {
     due();
     assert_eq!(monitor.snapshot()["activeId"], "slow");
     assert!(engine.probe_url("VPN", URL) >= 0);
+    monitor.stop();
+    engine.stop();
+}
+
+#[test]
+fn secondary_origin_allows_manual_connect_switch_and_pinned_recovery() {
+    let Some((mut peers, engine, ids)) = local_peers() else {
+        return;
+    };
+    let backend = Arc::new(Loopback(engine.clone()));
+    let monitor = Monitor::with_backend(backend.clone(), ids.clone(), false, None);
+    let list = Monitor::with_backend(backend, ids, false, None);
+    peers.online("fast-alt backup-alt");
+    assert!(list.test_all()["fast"].is_u64());
+    monitor.manual("fast").unwrap();
+    assert_eq!(monitor.snapshot()["activeId"], "fast");
+    assert_eq!(engine.probe_url("VPN", URL), -1);
+    assert!(engine.probe_url("VPN", ALTERNATE) >= 0);
+    monitor.manual("backup").unwrap();
+    assert_eq!(monitor.snapshot()["activeId"], "backup");
+    assert!(engine.probe_url("VPN", ALTERNATE) >= 0);
+
+    // Reproduce a complete loss on a route using the primary origin, then
+    // restore only the alternate. The pinned route stays usable thereafter.
+    peers.online("slow");
+    monitor.manual("slow").unwrap();
+    peers.online("");
+    check_due(&monitor);
+    assert_eq!(monitor.snapshot()["phase"], "degraded");
+    check_due(&monitor);
+    assert_eq!(monitor.snapshot()["phase"], "offline");
+    peers.online("slow-alt");
+    for _ in 0..3 {
+        check_due(&monitor);
+        let state = monitor.snapshot();
+        assert_eq!(state["phase"], "online");
+        assert_eq!(state["activeId"], "slow");
+        assert!(state["pings"]["slow"].is_u64());
+    }
+    assert!(engine.probe_url("VPN", ALTERNATE) >= 0);
+    monitor.stop();
+    engine.stop();
+}
+
+#[test]
+fn secondary_origin_works_at_startup_on_quick_switch_and_in_backup_scan() {
+    let Some((mut peers, engine, ids)) = local_peers() else {
+        return;
+    };
+    let monitor = Monitor::with_backend(Arc::new(Loopback(engine.clone())), ids, true, None);
+    monitor
+        .update_priorities(
+            Priorities::from([("slow".into(), Priority::Favorite)]),
+            || Ok(()),
+        )
+        .unwrap();
+    peers.online("slow-alt fast");
+    monitor.start().unwrap();
+    assert_eq!(monitor.snapshot()["activeId"], "slow");
+    assert_eq!(peers.online("backup-alt fast")["slow"], 2);
+    monitor
+        .update_priorities(
+            Priorities::from([
+                ("backup".into(), Priority::Favorite),
+                ("fast".into(), Priority::Favorite),
+            ]),
+            || Ok(()),
+        )
+        .unwrap();
+    check_due(&monitor);
+    check_due(&monitor);
+    assert_eq!(monitor.snapshot()["activeId"], "backup");
+    assert!(engine.probe_url("VPN", ALTERNATE) >= 0);
+
+    // First favorite unavailable, second responds only to the alternate.
+    peers.online("slow");
+    monitor.manual("slow").unwrap();
+    peers.online("fast-alt");
+    check_due(&monitor);
+    check_due(&monitor);
+    assert_eq!(monitor.snapshot()["activeId"], "fast");
+    assert!(engine.probe_url("VPN", ALTERNATE) >= 0);
+
+    peers.online("");
+    check_due(&monitor);
+    check_due(&monitor);
+    assert_eq!(monitor.snapshot()["phase"], "offline");
+    peers.online("backup-alt");
+    check_due(&monitor);
+    assert_eq!(monitor.snapshot()["activeId"], "backup");
+    assert!(engine.probe_url("VPN", ALTERNATE) >= 0);
     monitor.stop();
     engine.stop();
 }

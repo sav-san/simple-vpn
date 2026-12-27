@@ -311,6 +311,78 @@ mod tests {
     }
 
     #[test]
+    fn uuid_spelling_keeps_legacy_ids_selection_and_priorities_without_restart() {
+        with_profile(|original, root| {
+            let uuid = "bf000d23-0752-40b4-affe-68f7707a9661";
+            let upper = uuid.to_ascii_uppercase();
+            let link =
+                |id: &str, port: u16| format!("vless://{id}@node.example:{port}?security=tls");
+            let mut old = group(
+                &format!("{}\n{}", link(uuid, 443), link(uuid, 8443)),
+                &V::Null,
+            )
+            .unwrap();
+            old["url"] = json!("https://provider.invalid/sub");
+            old["servers"][0]["outbound"]["uuid"] = json!(upper);
+            old["servers"][0]["id"] = json!("legacy");
+            old["servers"][0]["priority"] = json!("blocked");
+            old["servers"][1]["priority"] = json!("favorite");
+            let favorite = old["servers"][1]["id"].clone();
+            let mut cfg = empty();
+            cfg["selectedId"] = json!("legacy");
+            cfg["groups"] = json!([old]);
+            channel::atomic(&original.file, &cfg).unwrap();
+            let svc = Service::load(root.to_owned()).unwrap();
+            let (cfg, serial) = {
+                let i = svc.inner.lock().unwrap();
+                (i.cfg.clone(), i.serial)
+            };
+            let old = &cfg["groups"][0];
+            // Reverse the order, swap letter case and include a duplicate alias.
+            let input = format!(
+                "{}\n{}\n{}",
+                link(&upper, 8443),
+                link(uuid, 443),
+                link(&upper, 443)
+            );
+            let mut fresh = group(&input, old).unwrap();
+            fresh["url"] = old["url"].clone();
+            assert!(!routing_changed(old, &fresh));
+            svc.apply_refresh(cfg, 0, fresh, false).unwrap();
+            assert_eq!(svc.inner.lock().unwrap().serial, serial);
+            let reloaded = Service::load(root.to_owned()).unwrap();
+            let state = reloaded.command("state", V::Null).unwrap();
+            let rows = list(&state["groups"][0]["servers"]);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["id"], favorite);
+            assert_eq!(rows[0]["priority"], "favorite");
+            assert_eq!(rows[1]["id"], "legacy");
+            assert_eq!(rows[1]["priority"], "blocked");
+            assert_eq!(state["selectedId"], "legacy");
+        });
+    }
+
+    #[test]
+    fn a_blocked_legacy_alias_wins_when_uuid_spellings_merge() {
+        let link = "vless://bf000d23-0752-40b4-affe-68f7707a9661@node.example:443";
+        let mut old = group(link, &V::Null).unwrap();
+        let mut blocked = old["servers"][0].clone();
+        blocked["id"] = json!("blocked-alias");
+        blocked["priority"] = json!("blocked");
+        old["servers"][0]["priority"] = json!("favorite");
+        old["servers"].as_array_mut().unwrap().push(blocked);
+        let fresh = group(link, &old).unwrap();
+        assert_eq!(fresh["servers"][0]["id"], "blocked-alias");
+        assert_eq!(
+            refreshed_selection(&old, &fresh, &old["servers"][0]["id"]),
+            "blocked-alias"
+        );
+        let moved = group(&link.replace("node.example", "other.example"), &old).unwrap();
+        assert_ne!(moved["servers"][0]["id"], "blocked-alias");
+        assert!(routing_changed(&old, &moved));
+    }
+
+    #[test]
     fn interval_is_validated_persisted_and_does_not_restart_the_service() {
         with_profile(|svc, root| {
             let state = svc.command("state", V::Null).unwrap();
@@ -323,13 +395,43 @@ mod tests {
                 assert_eq!(v["groups"], state["groups"]);
                 assert_eq!(svc.inner.lock().unwrap().serial, serial);
             }
-            for bad in [json!(0), json!(3), json!(-1), json!("2"), V::Null] {
+            for bad in [
+                json!(0),
+                json!(3),
+                json!(24),
+                json!(-1),
+                json!("2"),
+                V::Null,
+            ] {
                 assert!(svc.command("refreshHours", bad).is_err());
             }
             let reloaded = Service::load(root.to_owned()).unwrap();
             assert_eq!(
                 reloaded.command("state", V::Null).unwrap()["refreshHours"],
-                24
+                6
+            );
+        });
+    }
+
+    #[test]
+    fn old_daily_interval_migrates_to_six_hours_without_touching_profiles() {
+        with_profile(|svc, root| {
+            let mut cfg = svc.inner.lock().unwrap().cfg.clone();
+            cfg["refreshHours"] = json!(24);
+            channel::atomic(&svc.file, &cfg).unwrap();
+            let upgraded = Service::load(root.to_owned()).unwrap();
+            let state = upgraded.command("state", V::Null).unwrap();
+            assert_eq!(state["refreshHours"], 6);
+            assert_eq!(upgraded.inner.lock().unwrap().interval(), 6 * HOUR);
+            assert_eq!(
+                serde_json::from_slice::<V>(&fs::read(&svc.file).unwrap()).unwrap(),
+                cfg
+            );
+            upgraded.command("pick", cfg["selectedId"].clone()).unwrap();
+            cfg["refreshHours"] = json!(6);
+            assert_eq!(
+                serde_json::from_slice::<V>(&fs::read(&svc.file).unwrap()).unwrap(),
+                cfg
             );
         });
     }

@@ -635,7 +635,7 @@ impl Ui {
         if state["killSwitch"] == true && !has_vpn_route(&options) {
             self.notify("Для Kill Switch нужен хотя бы один маршрут «Через VPN». Сначала добавьте другое правило VPN или измените маршрут для остального трафика.");
         } else {
-            send("options", options);
+            self.save_routes(options, send);
         }
     }
 
@@ -681,12 +681,12 @@ impl Ui {
                     .unwrap_or_default();
                 let control =
                     Rect::from_center_size(row.right_center() - vec2(119., 0.), vec2(212., 34.));
-                let next = segments(ui, control, &["1 ч", "2 ч", "6 ч", "24 ч"], current, t);
+                let next = segments(ui, control, &["1 ч", "2 ч", "4 ч", "6 ч"], current, t);
                 if next != current && !self.pending {
                     self.pending = true;
                     send("refreshHours", json!(REFRESH_HOURS[next]));
                 }
-                paragraph(ui, "При запуске Windows и SimpleVPN подписки обновляются сразу. По расписанию — только если за последние 5 минут суммарная скорость приёма и отдачи на ПК не превышала 4 КиБ/с.", t.muted);
+                paragraph(ui, "При запуске Windows и SimpleVPN подписки обновляются сразу. По расписанию — если приём и отдача на всём ПК в сумме не превышали 1 МБ/с пять минут подряд. Учитывается и трафик в обход VPN.", t.muted);
                 subhead(ui, "Способ подключения", t);
                 if state["killSwitch"] == true {
                     paragraph(ui, "Kill Switch требует TUN и отключает локальный DNS. При остановке службы могут временно прерваться и прямые подключения.", t.muted);
@@ -701,6 +701,16 @@ impl Ui {
                 );
             }
             "route" => {
+                let rows = list(&state["rules"]);
+                let draft = self.edits.latest().cloned().map(|mut next| {
+                    next["killSwitch"] = state["killSwitch"].clone();
+                    next["killMigration"] = state["killMigration"].clone();
+                    next
+                });
+                if self.pending && draft.is_none() {
+                    ui.disable();
+                }
+                let state = draft.as_ref().unwrap_or(state);
                 let policy = block(ui, 50., t);
                 left(
                     ui.painter(),
@@ -722,7 +732,7 @@ impl Ui {
                     if state["killSwitch"] == true && mode == "mixed" && !has_vpn_route(&next) {
                         next["defaultRoute"] = json!("vpn");
                     }
-                    send("options", next);
+                    self.save_routes(next, send);
                 }
                 if state["killMigration"] == true {
                     paragraph(ui, "После обновления весь трафик по-прежнему идёт через VPN. Выберите «По правилам», чтобы вернуть сохранённые исключения. Для прямых подключений будет виден ваш обычный IP.", t.muted);
@@ -745,7 +755,7 @@ impl Ui {
                     ) {
                         self.edit_routing(state, "defaultRoute", json!(route), send);
                     }
-                    self.routing_groups(ui, state, t, send);
+                    self.routing_groups(ui, state, rows, t, send);
                     let rules = list(&state["rules"]);
                     if rules.iter().any(|r| r["kind"] == "site") {
                         paragraph(ui, "Сайт имеет приоритет над приложением. Для поддомена можно задать отдельное правило.", t.muted);

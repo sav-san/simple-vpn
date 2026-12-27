@@ -324,6 +324,7 @@ pub struct Ui {
     folded: HashSet<String>,
     reveal_group: Option<String>,
     rule_groups: rules::Groups,
+    edits: rules::Edits,
     dialog: &'static str,
     target: String,
     editor: String,
@@ -355,12 +356,23 @@ impl Ui {
     }
     pub fn receive(&mut self, cmd: &str, data: V) {
         match cmd {
-            "error" => {
-                self.pending = false;
-                if self.dialog.is_empty() {
-                    self.notify(s(&data))
+            "options" if self.edits.latest().is_some() => {
+                self.edits.acknowledge();
+                self.pending = self.edits.latest().is_some();
+            }
+            "optionsError" | "error" => {
+                let message = if cmd == "optionsError" && self.edits.latest().is_some() {
+                    // Dropping the draft restores the last confirmed state.
+                    self.edits = rules::Edits::default();
+                    format!("Изменения маршрутизации не сохранены. {}", s(&data))
                 } else {
-                    self.message = s(&data).to_owned()
+                    s(&data).to_owned()
+                };
+                self.pending = self.edits.latest().is_some();
+                if self.dialog.is_empty() {
+                    self.notify(message)
+                } else {
+                    self.message = message
                 }
             }
             "paste" | "qr"
@@ -420,6 +432,10 @@ impl Ui {
     }
 
     pub fn render(&mut self, ctx: &Context, state: &V, analytics: &V, send: &mut SendAction<'_>) {
+        // Acknowledgements arrive between frames, including while another
+        // page is open or the window has been hidden in the tray.
+        self.edits.flush(send);
+        self.pending |= self.edits.latest().is_some();
         if !self.initialized {
             self.initialized = true;
             if let Ok(ico) = image::load_from_memory_with_format(

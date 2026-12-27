@@ -666,7 +666,8 @@ fn refresh_interval_is_independent_of_routes_and_connection_options() {
     assert!(!app.labels.iter().any(|(s, _)| s == "Программы"));
     app.click_label(&state, "1 ч"); // default on upgrade
     assert!(app.actions.is_empty());
-    for hours in [2, 6, 24, 1] {
+    assert!(!app.labels.iter().any(|(s, _)| s == "24 ч"));
+    for hours in [2, 4, 6, 1] {
         app.click_label(&state, &format!("{hours} ч"));
         assert_eq!(app.refresh_requests.last(), Some(&json!(hours)));
         state["refreshHours"] = json!(hours);
@@ -855,6 +856,105 @@ fn grouped_fixture() -> Value {
         {"kind":"folder","path":r"C:\Apps\Discord","action":"vpn"}
     ]);
     state
+}
+
+fn open_site_rules(state: &Value) -> Preview {
+    let mut app = Preview {
+        size: Some((1013, 1010)),
+        ..Default::default()
+    };
+    app.frame(state, &Value::Null, vec![], None);
+    app.click(state, &Value::Null, pos2(32., 234.));
+    app.click_label(state, "Сайты");
+    app
+}
+
+#[test]
+fn rapid_rule_deletions_are_serialized_and_persist_after_reload() {
+    use crate::service::Service;
+    let mut state = grouped_fixture();
+    state["auto"] = json!(false);
+    let mut app = open_site_rules(&state);
+    let a = app.center("chatgpt.com");
+    let b = app.center("YouTube · 8 доменов");
+    app.click(&state, &Value::Null, pos2(484., a.y));
+    app.click(&state, &Value::Null, pos2(484., b.y));
+    assert_eq!(app.options.len(), 1);
+    assert_eq!(app.options[0]["rules"][0]["path"], "https://youtube.com");
+
+    let temp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(temp.join("private")).unwrap();
+    let svc = Service::load(temp.clone()).unwrap();
+    let first = svc.command("options", app.options[0].clone()).unwrap();
+    state["rules"] = first["rules"].clone();
+    app.ui.receive("options", state.clone());
+    app.frame(&state, &Value::Null, vec![], None);
+    assert_eq!(app.options.len(), 2);
+    let second = svc.command("options", app.options[1].clone()).unwrap();
+    state["rules"] = second["rules"].clone();
+    app.ui.receive("options", state.clone());
+    app.frame(&state, &Value::Null, vec![], None);
+    assert_eq!(app.options.len(), 2);
+    let saved = Service::load(temp.clone())
+        .unwrap()
+        .command("state", Value::Null)
+        .unwrap();
+    std::fs::remove_dir_all(temp).unwrap();
+    let original = grouped_fixture();
+    assert_eq!(
+        saved["rules"],
+        json!([original["rules"][2], original["rules"][3]])
+    );
+}
+
+#[test]
+fn rapid_rule_changes_use_the_latest_draft_and_keep_kill_switch_routes() {
+    let mut state = grouped_fixture();
+    let mut app = open_site_rules(&state);
+    let a = app.center("chatgpt.com");
+    let b = app.center("YouTube · 8 доменов");
+    app.click(&state, &Value::Null, pos2(484., a.y));
+    app.click(&state, &Value::Null, pos2(425., b.y));
+    app.click(&state, &Value::Null, pos2(425., b.y + 68.));
+    assert_eq!(app.options.len(), 1);
+    state["rules"] = app.options[0]["rules"].clone();
+    app.ui.receive("options", state.clone());
+    app.frame(&state, &Value::Null, vec![], None);
+    state["rules"][0]["action"] = json!("direct");
+    assert_eq!(app.options[1]["rules"], state["rules"]);
+
+    let mut state = grouped_fixture();
+    state["rules"].as_array_mut().unwrap().truncate(2);
+    let mut app = open_site_rules(&state);
+    app.click(&state, &Value::Null, pos2(484., a.y));
+    app.click(&state, &Value::Null, pos2(484., b.y));
+    state["rules"] = app.options[0]["rules"].clone();
+    app.ui.receive("options", state.clone());
+    app.frame(&state, &Value::Null, vec![], None);
+    assert_eq!(
+        app.options.len(),
+        1,
+        "cannot delete the last protected rule"
+    );
+    assert_eq!(state["rules"][0]["path"], "https://youtube.com");
+}
+
+#[test]
+fn failed_rule_save_discards_unconfirmed_changes_and_allows_retry() {
+    let state = grouped_fixture();
+    let mut app = open_site_rules(&state);
+    let a = app.center("chatgpt.com");
+    let b = app.center("YouTube · 8 доменов");
+    app.click(&state, &Value::Null, pos2(484., a.y));
+    app.click(&state, &Value::Null, pos2(484., b.y));
+    app.ui.receive("optionsError", json!("Ошибка записи"));
+    app.frame(&state, &Value::Null, vec![], None);
+    assert_eq!(app.options.len(), 1);
+    app.center("Изменения маршрутизации не сохранены. Ошибка записи");
+    app.click(&state, &Value::Null, pos2(484., b.y));
+    assert_eq!(app.options.len(), 2);
+    assert_eq!(app.options[1]["rules"][0]["path"], "https://chatgpt.com");
+    assert_eq!(app.options[1]["rules"].as_array().unwrap().len(), 3);
 }
 
 fn exercise_rule_groups(render: bool) {
