@@ -4,12 +4,13 @@ mod refresh;
 use crate::{
     channel,
     config::{servers, sorted_rules, Connection},
-    eligibility::eligible,
     engine::Engine,
     kill::{self, Protection},
     monitor::Monitor,
     notices::{Inbox, Session},
-    now, profiles,
+    now,
+    priority::{Priorities, Priority},
+    profiles,
     traffic::Traffic,
 };
 use serde_json::{json, Value as V};
@@ -34,11 +35,13 @@ fn list(v: &V) -> &[V] {
 fn empty() -> V {
     json!({"groups":[],"rules":[],"auto":false,"defaultRoute":"vpn","mode":"mixed","selectedId":null})
 }
-fn ids(cfg: &V, restrict: bool) -> Vec<String> {
+fn priorities(cfg: &V) -> Priorities {
     servers(cfg)
-        .filter(|s| !restrict || eligible(s))
-        .map(|s| text(&s["id"]).to_owned())
+        .map(|s| (text(&s["id"]).to_owned(), Priority::of(s)))
         .collect()
+}
+fn ids(cfg: &V) -> Vec<String> {
+    servers(cfg).map(|s| text(&s["id"]).to_owned()).collect()
 }
 fn public_server(server: &V) -> V {
     let outbound = &server["outbound"];
@@ -64,7 +67,7 @@ fn public_server(server: &V) -> V {
     };
     json!({
         "id": server["id"], "name": server["name"], "protocol": outbound["type"],
-        "transport": transport, "security": security, "core": core, "eligible": eligible(server)
+        "transport": transport, "security": security, "core": core, "priority": Priority::of(server).key()
     })
 }
 fn public(cfg: &V) -> V {
@@ -96,9 +99,9 @@ fn routing_changed(old: &V, fresh: &V) -> bool {
     let by_id: HashMap<_, _> = a.iter().map(|s| (text(&s["id"]), s)).collect();
     a.len() != b.len()
         || b.iter().any(|s| {
-            by_id.get(text(&s["id"])).is_none_or(|prev| {
-                eligible(prev) != eligible(s) || prev["outbound"] != s["outbound"]
-            })
+            by_id
+                .get(text(&s["id"]))
+                .is_none_or(|prev| prev["outbound"] != s["outbound"])
         })
 }
 // Versions before 0.2.4 ignored non-default REALITY spider paths in
@@ -152,9 +155,12 @@ fn group(input: &str, old: &V) -> R<V> {
         if !seen.insert(hash.clone()) {
             continue;
         }
-        s["id"] = list(&old["servers"])
+        let previous = list(&old["servers"])
             .iter()
-            .find(|prev| prev["outbound"] == s["outbound"])
+            .find(|prev| prev["outbound"] == s["outbound"]);
+        // Local priorities are merged at commit time, never from the provider.
+        s["priority"] = json!(Priority::Normal.key());
+        s["id"] = previous
             .map(|prev| prev["id"].clone())
             .unwrap_or_else(|| json!(&hash[..20]));
         items.push(s);
@@ -206,6 +212,7 @@ struct Inner {
     backoff: u64,
     signal: &'static str,
     no_nodes: bool,
+    manual_next: Option<String>,
     inbox: Arc<Inbox>,
     notices: Option<Session>,
     proxy_report: Option<ProxyReport>,
@@ -319,6 +326,7 @@ impl Inner {
         self.wanted = false;
         self.signal = "";
         self.no_nodes = false;
+        self.manual_next = None;
         if let Some(l) = self.live.take() {
             let snap = l.monitor.snapshot();
             merge(&mut self.pings, &snap["pings"]);
@@ -358,7 +366,7 @@ impl Inner {
             v["proxyError"] = json!(error);
         }
         v["logs"] = json!(self.logs);
-        if v["auto"] == true && v["activeId"].is_null() {
+        if v["auto"] == true && v["activeId"].is_null() && self.manual_next.is_none() {
             v["selectedId"] = V::Null
         }
         v
@@ -424,6 +432,7 @@ impl Service {
             backoff: 2000,
             signal: "",
             no_nodes: false,
+            manual_next: None,
             inbox: Arc::default(),
             notices: None,
             proxy_report: None,
@@ -590,22 +599,20 @@ impl Service {
         }
         let cfg = i.effective();
         let auto = cfg["auto"] == true;
-        let allowed = ids(&cfg, auto);
+        let manual = i.manual_next.take();
+        // Keep every exit in the selector, including manual-only servers.
+        let allowed = ids(&cfg);
         if allowed.is_empty() {
             i.wanted = false;
             i.retry = 0;
             i.no_nodes = true;
-            i.pending = json!({"phase":"offline","reason":"Нет подходящих зарубежных серверов. Проверьте названия или отключите автоматизацию."});
+            i.pending = json!({"phase":"offline","reason":"Сначала добавьте сервер."});
             return;
         }
         i.notices = if auto && cfg["mode"] != "direct" {
-            Some(
-                i.inbox.begin(
-                    servers(&cfg)
-                        .filter(|s| allowed.iter().any(|id| id == text(&s["id"])))
-                        .map(|s| (text(&s["id"]).to_owned(), text(&s["name"]).to_owned())),
-                ),
-            )
+            Some(i.inbox.begin(
+                servers(&cfg).map(|s| (text(&s["id"]).to_owned(), text(&s["name"]).to_owned())),
+            ))
         } else {
             None
         };
@@ -635,20 +642,29 @@ impl Service {
                 .find(|id| cfg["selectedId"] == id.as_str())
                 .unwrap_or(&allowed[0])
                 .clone();
-            let m = Monitor::new(engine.clone(), allowed, auto, notices);
-            {
+            let m = {
                 let mut i = svc.inner.lock().unwrap();
                 if i.serial != serial {
                     engine.stop();
                     return;
                 }
+                // A priority may have changed while the engine was starting.
+                let m = Monitor::new(engine.clone(), allowed, auto, notices, priorities(&i.cfg));
                 i.live = Some(Live {
                     engine,
                     monitor: m.clone(),
                 });
-            }
+                m
+            };
             drop(launch);
-            if let Err(e) = if auto { m.start() } else { m.manual(&selected) } {
+            let result = if !auto {
+                m.manual(&selected)
+            } else if let Some(id) = manual {
+                m.manual(&id).or_else(|_| m.start())
+            } else {
+                m.start()
+            };
+            if let Err(e) = result {
                 svc.fail(serial, &e)
             }
         });
@@ -660,7 +676,7 @@ impl Service {
             return;
         }
         let cfg = i.effective();
-        let all = ids(&cfg, false);
+        let all = ids(&cfg);
         let shared = i.live.as_ref().map(|l| l.engine.clone());
         i.test_id += 1;
         let id = i.test_id;
@@ -687,7 +703,7 @@ impl Service {
                     return;
                 }
             };
-            let m = Monitor::new(engine.clone(), all, false, None);
+            let m = Monitor::new(engine.clone(), all, false, None, Priorities::new());
             {
                 let mut i = svc.inner.lock().unwrap();
                 if i.test_id != id {
@@ -743,7 +759,7 @@ impl Service {
         connect: bool,
         migrate: bool,
     ) -> R<()> {
-        let all = ids(&next, false);
+        let all = ids(&next);
         if all.len() > 256 || list(&next["groups"]).len() > 50 {
             return Err("Лимит клиента — 256 серверов и 50 групп.".into());
         }
@@ -873,12 +889,34 @@ impl Service {
                 i.log("Отключено вручную")
             }
             "test" => self.test(&mut self.inner.lock().unwrap()),
-            "pick" => {
-                let server = servers(&cfg)
-                    .find(|s| s["id"] == id)
+            "priority" => {
+                let key = data["id"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
                     .ok_or("Сервер не найден.")?;
-                if auto && !eligible(server) {
-                    return Err("Сервер исключён из автоматизации.".into());
+                let priority = Priority::parse(&data["priority"])?;
+                let server = cfg["groups"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .filter_map(|g| g["servers"].as_array_mut())
+                    .flatten()
+                    .find(|s| s["id"] == key)
+                    .ok_or("Сервер не найден.")?;
+                server["priority"] = json!(priority.key());
+                let mut i = self.inner.lock().unwrap();
+                let save = || channel::atomic(&self.file, &cfg);
+                if let Some(live) = &i.live {
+                    live.monitor.update_priorities(priorities(&cfg), save)?;
+                } else {
+                    save()?;
+                }
+                i.visible = public(&cfg);
+                i.cfg = cfg;
+            }
+            "pick" => {
+                if !servers(&cfg).any(|s| s["id"] == id) {
+                    return Err("Сервер не найден.".into());
                 }
                 if wanted {
                     let m = self
@@ -897,8 +935,12 @@ impl Service {
                     }
                     m.manual(id)?;
                 }
-                cfg["selectedId"] = data;
+                cfg["selectedId"] = data.clone();
                 self.commit(cfg, false, wanted)?;
+                if auto && !wanted {
+                    // A click while disconnected overrides the next connection only.
+                    self.inner.lock().unwrap().manual_next = Some(id.to_owned());
+                }
             }
             "refreshHours" => {
                 let hours = refresh::hours(&data).ok_or("Недопустимый интервал обновления.")?;
@@ -1363,7 +1405,7 @@ mod tests {
         .unwrap();
         assert_eq!(fresh["servers"][1]["id"], cfg["selectedId"]);
         assert!(!routing_changed(old, &fresh));
-        assert_eq!(ids(&cfg, true), vec![text(&old["servers"][0]["id"])]);
+        assert_eq!(ids(&cfg).len(), 2);
         if let (Some(binary), Some(_)) = (std::env::var_os("SING_BOX"), std::env::var_os("XRAY")) {
             Engine::validate(std::path::Path::new(&binary), &cfg).unwrap();
         }
@@ -1395,7 +1437,7 @@ mod tests {
         }
         assert!(!v.to_string().contains("hidden"));
         assert!(!v.to_string().contains("invalid"));
-        assert_eq!(v["groups"][0]["servers"][0]["eligible"], true);
+        assert_eq!(v["groups"][0]["servers"][0]["priority"], "normal");
         assert!(svc.command("pick", json!("absent")).is_err());
         assert_eq!(
             serde_json::from_slice::<V>(&fs::read(&file).unwrap()).unwrap(),
@@ -1451,8 +1493,8 @@ mod tests {
         let old = group("trojan://fake@proxy.example:443#Latvia", &V::Null).unwrap();
         let new = group("trojan://fake@proxy.example:443#Germany", &old).unwrap();
         assert!(!routing_changed(&old, &new));
-        let banned = group("trojan://fake@proxy.example:443#Kazakhstan", &old).unwrap();
-        assert!(routing_changed(&old, &banned));
+        let renamed = group("trojan://fake@proxy.example:443#Kazakhstan", &old).unwrap();
+        assert!(!routing_changed(&old, &renamed));
         let moved = group("trojan://fake@other.example:443#Germany", &old).unwrap();
         assert!(routing_changed(&old, &moved));
     }
@@ -1544,7 +1586,7 @@ mod tests {
             let mut i = svc.inner.lock().unwrap();
             i.wanted = true;
             i.live = Some(Live {
-                monitor: Monitor::new(engine.clone(), server_ids, false, None),
+                monitor: Monitor::new(engine.clone(), server_ids, false, None, Priorities::new()),
                 engine,
             });
         }
@@ -1565,6 +1607,15 @@ mod tests {
         assert_eq!(state()["proxyWorker"], false);
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_implicit_exclusions_by_name_country_address_or_lte() {
+        let g=group("trojan://fake@a.ru:443#Russia\ntrojan://fake@b.kz:443#Kazakhstan\ntrojan://fake@c.example:443#[Обход LTE] Europe\ntrojan://fake@d.invalid:443#Unknown", &V::Null).unwrap();
+        let cfg = json!({"groups":[g],"auto":true});
+        assert_eq!(ids(&cfg).len(), 4);
+        assert!(priorities(&cfg).values().all(|p| *p == Priority::Normal));
+        assert!(servers(&public(&cfg)).all(|s| s["priority"] == "normal"));
     }
 
     #[test]

@@ -261,5 +261,10 @@ fn live_switch_and_rollback_preserve_the_same_direct_udp_game_flow() {
         .any(|c| c["id"] == old_id));
     engine.select("one", || true).unwrap();
     check_game(7);
+    engine.park();
+    assert_eq!(engine.get("/proxies/VPN", 1000).unwrap()["now"], "WAIT");
+    check_game(8);
+    engine.select("two", || true).unwrap();
+    check_game(9);
     engine.stop();
 }

@@ -52,6 +52,28 @@ fn selected(state: &V) -> &str {
         .unwrap_or_else(|| s(&state["selectedId"]))
 }
 
+// Ordered as displayed both in the picker and in each subscription.
+const PRIORITIES: [(&str, &str, &str, &str); 3] = [
+    (
+        "favorite",
+        "favorite",
+        "Избранный",
+        "В первую очередь в режиме «Авто»",
+    ),
+    ("normal", "next", "Обычный", "Если нет доступных избранных"),
+    (
+        "blocked",
+        "blocked",
+        "Заблокированный",
+        "Только ручное подключение",
+    ),
+];
+
+fn priority_rank(server: &V) -> usize {
+    let kind = s(&server["priority"]);
+    PRIORITIES.iter().position(|p| p.0 == kind).unwrap_or(1)
+}
+
 fn refresh_hours(state: &V) -> u64 {
     state["refreshHours"]
         .as_u64()
@@ -365,7 +387,7 @@ impl Ui {
                 // stops reporting a confirmed state after the change.
                 self.toast = None;
             }
-            "import" | "refresh" | "delete" | "options" => {
+            "import" | "refresh" | "delete" | "options" | "priority" => {
                 self.pending = false;
                 self.open("");
                 if cmd == "import" {
@@ -868,11 +890,14 @@ impl Ui {
                     if servers.is_empty() {
                         continue;
                     }
-                    if self.sorted {
-                        servers.sort_by_key(|v| {
+                    servers.sort_by_cached_key(|v| {
+                        let ping = if self.sorted {
                             state["pings"][s(&v["id"])].as_u64().unwrap_or(u64::MAX)
-                        });
-                    }
+                        } else {
+                            0
+                        };
+                        (priority_rank(v), ping)
+                    });
                     if found {
                         ui.add_space(9.);
                     }
@@ -1000,13 +1025,25 @@ impl Ui {
                     }
                     for (i, v) in servers.iter().enumerate() {
                         let r = band(ui, 48.);
-                        let b = click(ui, r);
                         if !ui.is_rect_visible(r) {
                             continue;
                         }
                         let key = s(&v["id"]);
                         let chosen = selected(state) == key;
-                        let excluded = state["auto"] == true && v["eligible"] == false;
+                        let (kind, glyph, priority_title, _) = PRIORITIES[priority_rank(v)];
+                        let body = Rect::from_min_max(r.min, r.max - vec2(41., 0.));
+                        let action = Rect::from_min_max(body.right_top(), r.max);
+                        // Keep the click bound to this server if ping results reorder rows.
+                        let b = ui
+                            .interact(body, ui.id().with(("pick-server", key)), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let edit = ui
+                            .interact(
+                                action,
+                                ui.id().with(("server-priority", key)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
                         p.rect_filled(
                             r,
                             0,
@@ -1063,21 +1100,39 @@ impl Ui {
                                 color,
                             );
                         }
+                        if edit.hovered() {
+                            p.rect_filled(
+                                Rect::from_center_size(action.center(), Vec2::splat(31.)),
+                                7,
+                                t.edge,
+                            );
+                        }
                         icon(
                             &p,
-                            if excluded { "blocked" } else { "next" },
-                            r.right_center() - vec2(24., 0.),
-                            15.,
-                            t.muted,
+                            glyph,
+                            action.center(),
+                            if kind == "normal" { 16. } else { 19. },
+                            if kind == "favorite" {
+                                t.green
+                            } else if edit.hovered() {
+                                t.text
+                            } else {
+                                t.muted
+                            },
                         );
-                        if b.clicked() {
+                        if edit.clicked() || edit.secondary_clicked() || b.secondary_clicked() {
+                            self.target = key.to_owned();
+                            self.open("priority");
+                        } else if b.clicked() {
                             send("pick", v["id"].clone());
                         }
-                        if excluded {
-                            b.on_hover_text("Исключён из автоматизации");
-                        } else {
-                            b.on_hover_text(name);
-                        }
+                        edit.on_hover_ui(|ui| {
+                            ui.label(format!("{priority_title} · Изменить приоритет"));
+                        });
+                        b.on_hover_ui(|ui| {
+                            ui.label(name);
+                            ui.label("Правая кнопка мыши — изменить приоритет");
+                        });
                     }
                 }
                 if !found {

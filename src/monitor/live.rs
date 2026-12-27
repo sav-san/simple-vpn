@@ -19,11 +19,14 @@ impl Backend for Loopback {
         };
         self.0.check_url(id, url, 1600)
     }
+    fn park(&self) {
+        self.0.park()
+    }
     fn downloads(&self, id: &str) -> Option<Downloads> {
         self.0.downloads(id)
     }
-    fn select(&self, id: &str) -> Result<(), String> {
-        self.0.select(id, || self.probe("VPN") >= 0)
+    fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
+        self.0.select(id, confirm)
     }
 }
 
@@ -140,15 +143,55 @@ fn sing_box_failover_and_recovery() {
     due();
     assert_eq!(monitor.snapshot()["phase"], "offline");
     assert!(monitor.snapshot()["activeId"].is_null());
+    peers.online("backup slow");
+    // A formerly active server coming back online must not silently reopen
+    // the tunnel before an eligible exit is selected.
+    assert_eq!(engine.probe_url("VPN", URL), -1);
     peers.online("slow");
     due();
     assert_eq!(monitor.snapshot()["activeId"], "slow");
     assert!(engine.probe_url("VPN", URL) >= 0);
     let loss = next(&V::Null);
-    let restored = next(&loss["id"]);
+    let unavailable = next(&loss["id"]);
+    assert!(unavailable["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Нет интернета"));
+    let restored = next(&unavailable["id"]);
     assert!(loss["title"].as_str().unwrap().contains("потеряно"));
     assert!(restored["detail"].as_str().unwrap().contains("Node slow"));
     assert!(next(&restored["id"]).is_null());
+    let priorities = |a, b| {
+        monitor
+            .update_priorities(
+                Priorities::from([("backup".into(), a), ("fast".into(), b)]),
+                || Ok(()),
+            )
+            .unwrap()
+    };
+    // The first listed favorite works, so keep it even though another is faster.
+    priorities(Priority::Favorite, Priority::Favorite);
+    peers.online("backup fast");
+    due();
+    due();
+    assert_eq!(monitor.snapshot()["activeId"], "backup");
+    assert!(engine.probe_url("VPN", URL) >= 0);
+    // The new favorite fails. A fresh ordinary exit takes over via the same core.
+    peers.online("slow");
+    due();
+    due();
+    assert_eq!(monitor.snapshot()["activeId"], "slow");
+    assert!(engine.probe_url("VPN", URL) >= 0);
+    // A manual-only exit is reachable by click, never as an automatic fallback.
+    priorities(Priority::Blocked, Priority::Blocked);
+    peers.online("backup fast slow");
+    monitor.manual("fast").unwrap();
+    assert_eq!(monitor.snapshot()["activeId"], "fast");
+    peers.online("backup slow");
+    due();
+    due();
+    assert_eq!(monitor.snapshot()["activeId"], "slow");
+    assert!(engine.probe_url("VPN", URL) >= 0);
     monitor.stop();
     engine.stop();
 }

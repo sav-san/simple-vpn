@@ -8,7 +8,6 @@ mod channel;
 mod config;
 #[cfg(windows)]
 mod desktop;
-mod eligibility;
 mod engine;
 mod flags;
 mod kill;
@@ -18,6 +17,7 @@ mod notices;
 mod popup;
 #[cfg(all(test, not(windows)))]
 mod preview;
+mod priority;
 mod profiles;
 #[cfg(windows)]
 mod proxy_watch;

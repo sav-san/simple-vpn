@@ -51,6 +51,58 @@ pub(super) fn button(
     b.clicked()
 }
 
+fn server_priority_menu(ui: &mut egui::Ui, server: &V, t: Theme) -> Option<&'static str> {
+    let name = s(&server["name"]);
+    let title = band(ui, 24.);
+    flag(
+        ui.painter(),
+        name,
+        title.left_center() + vec2(11., 0.),
+        20.,
+        t,
+    );
+    limited(
+        ui.painter(),
+        Rect::from_min_max(title.min + vec2(29., 0.), title.max),
+        &flagless(name),
+        15.,
+        t.text,
+    );
+    ui.add_space(8.);
+    let mut choice = None;
+    for (i, (kind, glyph, title, detail)) in PRIORITIES.into_iter().enumerate() {
+        ui.add_space(5.);
+        let r = band(ui, 54.);
+        let b = click(ui, r);
+        let p = ui.painter();
+        let chosen = priority_rank(server) == i;
+        p.rect_filled(r, 7, if b.hovered() { t.hover } else { t.row });
+        outline(p, r, 7, if chosen { t.green } else { t.line });
+        icon(
+            p,
+            glyph,
+            r.left_center() + vec2(23., 0.),
+            20.,
+            if kind == "favorite" { t.green } else { t.text },
+        );
+        left(p, r.left_center() + vec2(45., -9.), title, 14., t.text);
+        left(p, r.left_center() + vec2(45., 10.), detail, 12., t.muted);
+        let c = r.right_center() - vec2(22., 0.);
+        p.circle_stroke(
+            c,
+            7.,
+            Stroke::new(1.4, if chosen { t.green } else { t.muted }),
+        );
+        if chosen {
+            p.circle_filled(c, 3.5, t.green);
+        }
+        if b.clicked() {
+            choice = Some(kind);
+        }
+    }
+    choice
+}
+
 fn picker(ui: &mut egui::Ui, r: Rect, title: &str, global: bool, t: Theme) -> (Response, Id) {
     let b = click(ui, r);
     let key = b.id.with("route");
@@ -724,6 +776,7 @@ impl Ui {
                 );
                 subhead(ui, "Подключение", t);
                 paragraph(ui,"Добавьте профиль через «+». Выберите сервер и нажмите кнопку питания. Включите автоматизацию для запуска вместе с ПК.",t.muted);
+                paragraph(ui, "Чтобы изменить приоритет для автовыбора, нажмите значок справа от сервера или щёлкните по строке правой кнопкой мыши.", t.muted);
                 subhead(ui, "Важные ограничения", t);
                 paragraph(ui,"TUN меняет маршруты для всех пользователей компьютера. Системный прокси действует в текущей учётной записи Windows. Без Kill Switch при обрыве VPN трафик может идти напрямую. Защиту можно включить в настройках.",t.muted);
                 paragraph(ui,"Проверки задержки выполняются через серверы с помощью HTTPS-запросов к www.gstatic.com. Для подтверждения обрыва используется также cp.cloudflare.com. При включённом локальном DNS запросы идут вне VPN.",t.muted);
@@ -876,6 +929,7 @@ impl Ui {
             "add" => "Добавить сервер",
             "delete" => "Удалить группу?",
             "auto" => "Полная автоматизация",
+            "priority" => "Приоритет сервера",
             "killOn" => "Включить Kill Switch?",
             "killOff" => "Выключить Kill Switch?",
             "menu" => "Серверы",
@@ -904,6 +958,19 @@ impl Ui {
             ui.add_space(15.);
             match key{
                 "site"=>close|=self.site_dialog(ui,state,focus,t,send),
+                "priority"=>{
+                    if let Some(server)=all(state).find(|v| s(&v["id"])==self.target){
+                        if let Some(next)=server_priority_menu(ui,server,t){
+                            if next==PRIORITIES[priority_rank(server)].0{
+                                close=true;
+                            }else{
+                                self.pending=true;
+                                self.message.clear();
+                                send("priority",json!({"id":server["id"],"priority":next}));
+                            }
+                        }
+                    }else{close=true;}
+                }
                 "killOn"|"killOff"=>{
                     close|=self.confirm_protection(ui,state,key=="killOn",t,send);
                 }
@@ -926,7 +993,7 @@ impl Ui {
                 }
                 "delete"|"auto"=>{
                     let deleting=key=="delete";
-                    paragraph(ui,if deleting{"Все серверы этой группы будут удалены."}else{"SimpleVPN выберет быстрый сервер при загрузке Windows и переключится на резервный при обрыве. После входа в систему приложение запустится в трее для показа уведомлений и включит прокси, если он выбран."},t.muted);
+                    paragraph(ui,if deleting{"Все серверы этой группы будут удалены."}else{"При загрузке Windows SimpleVPN выберет избранный сервер с наименьшим пингом. При обрыве сразу попробует другой избранный. Если избранных нет или они недоступны, подключится к самому быстрому из обычных. Заблокированные доступны только вручную.\n\nПосле входа в систему приложение запустится в трее для показа уведомлений и включит прокси, если он выбран."},t.muted);
                     let (cancel,yes)=if deleting{pair(ui,"Удалить","delete",t)}else{pair(ui,"Включить","primary",t)};
                     close|=cancel;
                     if yes{

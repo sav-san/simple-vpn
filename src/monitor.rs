@@ -3,12 +3,13 @@
 use crate::{
     engine::{Engine, Probe},
     notices::Session,
+    priority::{Priorities, Priority},
 };
 use serde_json::{json, Value as V};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,9 +36,13 @@ trait Backend: Send + Sync {
     fn downloads(&self, _id: &str) -> Option<Downloads> {
         None
     }
-    fn select(&self, id: &str) -> Result<(), String>;
+    fn park(&self) {}
+    fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String>;
 }
 impl Backend for Engine {
+    fn park(&self) {
+        Engine::park(self);
+    }
     fn probe(&self, id: &str) -> i64 {
         Engine::probe(self, id)
     }
@@ -47,8 +52,8 @@ impl Backend for Engine {
     fn downloads(&self, id: &str) -> Option<Downloads> {
         vpn_downloads(&self.connections().ok()?, id)
     }
-    fn select(&self, id: &str) -> Result<(), String> {
-        Engine::select(self, id, || self.probe("VPN") >= 0)
+    fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
+        Engine::select(self, id, confirm)
     }
 }
 
@@ -91,6 +96,8 @@ impl Grace {
 }
 
 struct State {
+    priorities: Priorities,
+    generation: u64,
     cancelled: bool,
     running: bool,
     active: Option<String>,
@@ -109,6 +116,8 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            priorities: Priorities::new(),
+            generation: 0,
             cancelled: false,
             running: false,
             active: None,
@@ -142,6 +151,7 @@ impl State {
         self.reason = reason;
     }
     fn begin(&mut self, kind: &str) {
+        self.generation += 1;
         self.check = json!({"kind":kind,"started":now(),"total":0,"done":0});
     }
     fn finish(&mut self) {
@@ -167,7 +177,10 @@ impl State {
             }
         };
         self.next_at = if delay == 0 { 0 } else { finished + delay };
-        self.check["finished"] = json!(finished);
+        // The route may already be live while the background scan finishes.
+        if self.check["done"] == self.check["total"] {
+            self.check["finished"] = json!(finished);
+        }
         self.check["nextAt"] = json!(self.next_at);
     }
     fn should_check(&mut self, source: &str, at: u64, instant: Instant) -> Option<&'static str> {
@@ -211,8 +224,38 @@ impl Monitor {
         ids: Vec<String>,
         auto: bool,
         notices: Option<Session>,
+        priorities: Priorities,
     ) -> Arc<Self> {
-        Self::with_backend(engine, ids, auto, notices)
+        let monitor = Self::with_backend(engine, ids, auto, notices);
+        monitor.state.lock().unwrap().priorities = priorities;
+        monitor
+    }
+    // Serialize the durable write with selection. Do not restart the engine
+    // or disconnect an already selected exit on a priority edit.
+    pub fn update_priorities(
+        &self,
+        priorities: Priorities,
+        save: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _guard = self
+            .operation
+            .try_lock()
+            .map_err(|_| "Идёт выбор сервера. Повторите после завершения.")?;
+        save()?;
+        let mut s = self.state.lock().unwrap();
+        if s.priorities != priorities && s.check["done"] != s.check["total"] {
+            // A confirmed switch can leave background workers running. Invalidate
+            // their snapshot before they can test newly blocked servers.
+            s.generation += 1;
+            s.check["finished"] = json!(now());
+        }
+        s.priorities = priorities;
+        if s.phase == "offline" && self.auto {
+            s.retry = INITIAL_RETRY;
+            s.next_at = now();
+            s.check["nextAt"] = json!(s.next_at);
+        }
+        Ok(())
     }
     fn with_backend(
         backend: Arc<dyn Backend>,
@@ -256,7 +299,7 @@ impl Monitor {
             }
         }
     }
-    pub fn start(&self) -> Result<(), String> {
+    pub fn start(self: &Arc<Self>) -> Result<(), String> {
         let _guard = self.operation.lock().unwrap();
         {
             let mut s = self.state.lock().unwrap();
@@ -352,6 +395,7 @@ impl Monitor {
                 return HashMap::new();
             }
             s.check["total"] = json!(ids.len());
+            s.check["done"] = json!(0);
         }
         let index = AtomicUsize::new(0);
         let measured = Mutex::new(HashMap::new());
@@ -401,12 +445,24 @@ impl Monitor {
     }
 
     fn activate(&self, id: &str, reason: &'static str, auto_ping: Option<i64>) -> bool {
-        if self.cancelled() || self.backend.select(id).is_err() {
+        if self.cancelled()
+            || self
+                .backend
+                .select(id, &mut || self.backend.probe("VPN") >= 0)
+                .is_err()
+        {
             return false;
         }
+        self.publish(id, reason, auto_ping)
+    }
+
+    fn publish(&self, id: &str, reason: &'static str, auto_ping: Option<i64>) -> bool {
         let mut s = self.state.lock().unwrap();
         if s.cancelled {
             return false;
+        }
+        if let Some(ms) = auto_ping {
+            s.pings.insert(id.to_owned(), ms);
         }
         s.active = Some(id.to_owned());
         s.running = true;
@@ -422,7 +478,7 @@ impl Monitor {
         true
     }
 
-    fn choose(&self, failed: Option<(&str, &Grace)>, attempts: usize) {
+    fn choose(self: &Arc<Self>, failed: Option<(&str, &Grace)>, attempts: usize) {
         let reason = {
             let mut s = self.state.lock().unwrap();
             if s.cancelled {
@@ -441,69 +497,248 @@ impl Monitor {
                 "Сервер выбран автоматически"
             }
         };
-        let mut candidates = self
-            .ids
-            .iter()
-            .map(String::as_str)
-            .filter(|id| Some(*id) != failed.map(|(key, _)| key))
-            .collect::<Vec<_>>();
-        let scan = Instant::now();
-        let results = self.measure(&candidates, attempts);
-        if let Some((id, grace)) = failed {
-            if self.cancelled() {
-                return;
-            }
-            // On a slow scan retry the current exit even if all apps are idle.
-            let traffic = grace.recovered(&*self.backend, id);
-            let delay = if !traffic && scan.elapsed() >= Duration::from_secs(1) && !self.cancelled()
-            {
-                match self.backend.check(id, false) {
-                    Probe::Reached(ms) => Some(ms),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+        let mut favorites = Vec::new();
+        let mut normal = Vec::new();
+        let mut all_blocked = true;
+        {
             let mut s = self.state.lock().unwrap();
-            if s.cancelled {
-                return;
-            }
-            if traffic || delay.is_some() {
-                if let Some(ms) = delay {
-                    s.pings.insert(id.to_owned(), ms);
+            for id in &self.ids {
+                let tier = match s.priorities.get(id).copied().unwrap_or_default() {
+                    Priority::Favorite => &mut favorites,
+                    Priority::Normal => &mut normal,
+                    Priority::Blocked => continue,
+                };
+                all_blocked = false;
+                if failed.is_none_or(|(lost, _)| lost != id) {
+                    tier.push(id.as_str());
                 }
-                s.update("online", "Подключено");
-                if let Some(notices) = &self.notices {
-                    notices.connected(id, delay);
-                }
-                return;
             }
-            s.pings.insert(id.to_owned(), -1);
+            if let Some((id, _)) = failed {
+                s.pings.insert(id.to_owned(), -1);
+            }
         }
-        // Keep ranking independent of manual list tests that might complete
-        // while the controller is measuring alternatives.
-        candidates.retain(|id| results.get(*id).is_some_and(|ms| *ms >= 0));
-        candidates.sort_by_key(|id| results[*id]);
-        for id in candidates {
-            if self.activate(id, reason, Some(results[id])) {
+        if let (Some((id, grace)), Some((&quick, rest))) = (failed, favorites.split_first()) {
+            if self.fast_switch(quick, rest, &normal, reason)
+                || self.original_recovered(id, grace, true)
+            {
                 return;
             }
+        } else {
+            for mut tier in [favorites, normal] {
+                if tier.is_empty() || self.cancelled() {
+                    continue;
+                }
+                let scan = Instant::now();
+                let results = self.measure(&tier, attempts);
+                if let Some((id, grace)) = failed {
+                    if self.original_recovered(id, grace, scan.elapsed() >= Duration::from_secs(1))
+                    {
+                        return;
+                    }
+                }
+                // Independent of any manual list test completing concurrently.
+                tier.retain(|id| results.get(*id).is_some_and(|ms| *ms >= 0));
+                tier.sort_by_key(|id| results[*id]);
+                for id in tier {
+                    if self.activate(id, reason, Some(results[id])) {
+                        return;
+                    }
+                }
+            }
+        }
+        if failed.is_some() && !self.cancelled() {
+            self.backend.park();
         }
         let mut s = self.state.lock().unwrap();
         if !s.cancelled {
             s.active = None;
-            s.update("offline", "Нет доступных серверов.");
+            s.update(
+                "offline",
+                if all_blocked {
+                    "Все серверы исключены из автовыбора."
+                } else {
+                    "Нет интернета или доступных VPN-серверов."
+                },
+            );
             if let Some(notices) = &self.notices {
-                notices.failed();
+                notices.unavailable(all_blocked);
             }
         }
     }
 
-    pub fn tick(&self, source: &str) {
+    fn original_recovered(&self, id: &str, grace: &Grace, recheck: bool) -> bool {
+        {
+            let s = self.state.lock().unwrap();
+            if s.cancelled {
+                return true;
+            }
+            if s.priorities.get(id) == Some(&Priority::Blocked) {
+                return false;
+            }
+        }
+        // On a slow scan retry the current exit even if all apps are idle.
+        let traffic = grace.recovered(&*self.backend, id);
+        let delay = if !traffic && recheck && !self.cancelled() {
+            match self.backend.check(id, false) {
+                Probe::Reached(ms) => Some(ms),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut s = self.state.lock().unwrap();
+        if s.cancelled {
+            return true;
+        }
+        if traffic || delay.is_some() {
+            if let Some(ms) = delay {
+                s.pings.insert(id.to_owned(), ms);
+            }
+            s.update("online", "Подключено");
+            if let Some(notices) = &self.notices {
+                notices.connected(id, delay);
+            }
+            return true;
+        }
+        false
+    }
+
+    // The engine invokes confirm only after PUT + readback of the new exit.
+    // Probe the selector itself, in parallel with a fresh, bounded list scan.
+    fn fast_switch(
+        self: &Arc<Self>,
+        quick: &str,
+        favorites: &[&str],
+        normal: &[&str],
+        reason: &'static str,
+    ) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        let mut scan = None;
+        let mut ping = None;
+        let selected = self.backend.select(quick, &mut || {
+            if self.cancelled() {
+                return false;
+            }
+            scan = Some(self.scan_backups(favorites, normal));
+            if let Probe::Reached(ms) = self.backend.check("VPN", false) {
+                ping = Some(ms);
+            }
+            ping.is_some() && !self.cancelled()
+        });
+        if self.cancelled() {
+            return false;
+        }
+        if selected.is_ok() && ping.is_some() {
+            return self.publish(quick, reason, ping);
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .pings
+            .insert(quick.to_owned(), -1);
+
+        // A failed PUT may have skipped the callback. Never re-use cached
+        // pings. Prefer the fastest fresh favorite already measured, and
+        // consider ordinary exits only after all favorites have failed.
+        let rx = scan.unwrap_or_else(|| self.scan_backups(favorites, normal));
+        let mut pending = favorites.len();
+        let mut ready = Vec::new();
+        let mut next = rx.recv().ok();
+        while !self.cancelled() {
+            // Results can arrive while a different candidate is being
+            // confirmed. Re-rank before every attempt.
+            for (id, delay, favorite) in next.take().into_iter().chain(rx.try_iter()) {
+                if favorite {
+                    pending -= 1;
+                }
+                if delay >= 0 {
+                    ready.push((!favorite, delay, id));
+                }
+            }
+            ready.sort_unstable();
+            if !ready.is_empty() && (!ready[0].0 || pending == 0) {
+                let (_, delay, id) = ready.remove(0);
+                if self.activate(&id, reason, Some(delay)) {
+                    return true;
+                }
+            } else {
+                next = rx.recv().ok();
+                if next.is_none() {
+                    break;
+                }
+            }
+        }
+        false
+    }
+
+    fn scan_backups(
+        self: &Arc<Self>,
+        favorites: &[&str],
+        normal: &[&str],
+    ) -> mpsc::Receiver<(String, i64, bool)> {
+        let ids = Arc::new(
+            favorites
+                .iter()
+                .chain(normal)
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>(),
+        );
+        let favorite_count = favorites.len();
+        let generation = {
+            let mut s = self.state.lock().unwrap();
+            if s.cancelled {
+                return mpsc::channel().1;
+            }
+            s.check["total"] = json!(ids.len());
+            s.check["done"] = json!(0);
+            s.generation
+        };
+        let index = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..ids.len().min(4) {
+            let (monitor, ids, index, tx) = (self.clone(), ids.clone(), index.clone(), tx.clone());
+            std::thread::spawn(move || loop {
+                let n = index.fetch_add(1, Ordering::Relaxed);
+                let Some(id) = ids.get(n) else {
+                    return;
+                };
+                {
+                    let s = monitor.state.lock().unwrap();
+                    if s.cancelled || s.generation != generation {
+                        return;
+                    }
+                }
+                let delay = match monitor.backend.check(id, false) {
+                    Probe::Reached(ms) => ms,
+                    _ => -1,
+                };
+                let mut s = monitor.state.lock().unwrap();
+                // Stop, a manual selection or another incident invalidates
+                // the entire scan, including in-flight results.
+                if s.cancelled || s.generation != generation {
+                    return;
+                }
+                s.pings.insert(id.clone(), delay);
+                let done = s.check["done"].as_u64().unwrap_or(0) + 1;
+                s.check["done"] = json!(done);
+                if done == ids.len() as u64 && !s.check["nextAt"].is_null() {
+                    s.check["finished"] = json!(now());
+                }
+                // The receiver is gone once an exit is confirmed. Remaining
+                // measurements can update the list but never change the exit.
+                let _ = tx.send((id.clone(), delay, n < favorite_count));
+            });
+        }
+        rx
+    }
+
+    pub fn tick(self: &Arc<Self>, source: &str) {
         self.tick_at(source, now(), Instant::now());
     }
 
-    fn tick_at(&self, source: &str, at: u64, instant: Instant) {
+    fn tick_at(self: &Arc<Self>, source: &str, at: u64, instant: Instant) {
         let (_guard, active, grace) = {
             let mut s = self.state.lock().unwrap();
             let Ok(guard) = self.operation.try_lock() else {
@@ -523,7 +758,7 @@ impl Monitor {
         self.state.lock().unwrap().finish();
     }
 
-    fn check_active(&self, id: &str, grace: Option<&Grace>) {
+    fn check_active(self: &Arc<Self>, id: &str, grace: Option<&Grace>) {
         let recovered = || grace.is_some_and(|g| g.recovered(&*self.backend, id));
         let online = || {
             let mut s = self.state.lock().unwrap();
@@ -621,11 +856,15 @@ mod tests {
         fn downloads(&self, _: &str) -> Option<Downloads> {
             self.traffic.lock().unwrap().pop()
         }
-        fn select(&self, id: &str) -> Result<(), String> {
+        fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
             if self.reject.lock().unwrap().as_deref() == Some(id) {
                 return Err("unavailable".into());
             }
             self.selected.lock().unwrap().push(id.into());
+            let verify = self.samples.lock().unwrap().contains_key("VPN");
+            if verify && !confirm() {
+                return Err("unavailable".into());
+            }
             Ok(())
         }
     }
@@ -645,9 +884,178 @@ mod tests {
     fn deadline(m: &Monitor) -> u64 {
         m.state.lock().unwrap().next_at
     }
-    fn due(m: &Monitor) {
+    fn due(m: &Arc<Monitor>) {
         m.tick_at("", deadline(m), Instant::now() + Duration::from_secs(2));
     }
+    fn priorities(m: &Monitor, choices: &[(&str, Priority)]) {
+        m.update_priorities(
+            choices.iter().map(|(id, p)| (id.to_string(), *p)).collect(),
+            || Ok(()),
+        )
+        .unwrap();
+    }
+    #[test]
+    fn favorite_tier_wins_even_over_faster_normal_then_falls_back() {
+        for available in [true, false] {
+            let (f, m) = fixture(true);
+            priorities(&m, &[("b", Priority::Favorite), ("c", Priority::Favorite)]);
+            if !available {
+                f.set("b", &[-1]);
+                f.set("c", &[-1]);
+            }
+            m.start().unwrap();
+            assert_eq!(m.snapshot()["activeId"], if available { "b" } else { "a" });
+            assert_eq!(
+                f.calls.lock().unwrap().iter().any(|id| id == "a"),
+                !available
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_exit_is_manual_only_in_auto_and_still_testable() {
+        let (f, m) = fixture(true);
+        priorities(&m, &[("a", Priority::Blocked)]);
+        m.start().unwrap();
+        assert_eq!(m.snapshot()["activeId"], "b");
+        assert!(!f.calls.lock().unwrap().iter().any(|id| id == "a"));
+        f.set("b", &[-1]);
+        due(&m);
+        due(&m);
+        assert_eq!(m.snapshot()["activeId"], "c");
+        assert!(!f.calls.lock().unwrap().iter().any(|id| id == "a"));
+        m.manual("a").unwrap();
+        assert_eq!(m.snapshot()["activeId"], "a");
+        let list = Monitor::with_backend(f.clone(), m.ids.clone(), false, None);
+        assert_eq!(list.test_all()["a"], 10);
+        f.set("a", &[-1]);
+        due(&m);
+        due(&m);
+        assert_eq!(m.snapshot()["activeId"], "c");
+    }
+
+    #[test]
+    fn all_blocked_never_auto_selects_and_edit_resumes_without_restart() {
+        let (f, m) = fixture(true);
+        priorities(
+            &m,
+            &[
+                ("a", Priority::Blocked),
+                ("b", Priority::Blocked),
+                ("c", Priority::Blocked),
+            ],
+        );
+        m.start().unwrap();
+        due(&m);
+        assert_eq!(m.snapshot()["phase"], "offline");
+        assert!(f.calls.lock().unwrap().is_empty());
+        assert!(m
+            .update_priorities(Priorities::new(), || Err("disk".into()))
+            .is_err());
+        due(&m);
+        assert!(f.calls.lock().unwrap().is_empty());
+        m.manual("a").unwrap();
+        f.set("a", &[-1]);
+        due(&m);
+        due(&m);
+        assert_eq!(m.snapshot()["phase"], "offline");
+        priorities(&m, &[("c", Priority::Favorite)]);
+        m.tick("");
+        assert_eq!(m.snapshot()["activeId"], "c");
+    }
+
+    #[test]
+    fn fast_switch_starts_scan_after_selection_and_does_not_wait_for_it() {
+        struct Delayed {
+            inner: Arc<Fake>,
+            started: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Backend for Delayed {
+            fn probe(&self, id: &str) -> i64 {
+                if id == "c" {
+                    assert_eq!(*self.inner.selected.lock().unwrap(), ["a", "b"]);
+                    self.started.send(()).unwrap();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                }
+                self.inner.probe(id)
+            }
+            fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
+                self.inner.select(id, confirm)
+            }
+        }
+        let (f, _) = fixture(true);
+        let (started, waiting) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let m = Monitor::with_backend(
+            Arc::new(Delayed {
+                inner: f.clone(),
+                started,
+                resume: Mutex::new(gate),
+            }),
+            ["a", "b", "c"].map(String::from).to_vec(),
+            true,
+            None,
+        );
+        m.manual("a").unwrap();
+        priorities(
+            &m,
+            &[
+                ("a", Priority::Favorite),
+                ("b", Priority::Favorite),
+                ("c", Priority::Favorite),
+            ],
+        );
+        f.set("a", &[-1]);
+        f.set("VPN", &[53]);
+        f.set("c", &[2]);
+        due(&m);
+        due(&m);
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(m.snapshot()["activeId"], "b");
+        assert_eq!(m.snapshot()["pings"]["b"], 53);
+        assert!(!f.calls.lock().unwrap().iter().any(|id| id == "b"));
+        assert!(m.snapshot()["check"]["finished"].is_null());
+        priorities(&m, &[("c", Priority::Blocked)]);
+        resume.send(()).unwrap();
+        assert!(m.snapshot()["check"]["finished"].is_number());
+        assert_eq!(m.snapshot()["activeId"], "b");
+        assert!(m.snapshot()["pings"]["c"].is_null());
+    }
+
+    #[test]
+    fn failed_quick_switch_uses_fresh_favorite_before_faster_normal() {
+        let (f, _) = fixture(true);
+        f.set("d", &[1]);
+        let m = Monitor::with_backend(
+            f.clone(),
+            ["a", "b", "c", "d"].map(String::from).to_vec(),
+            true,
+            None,
+        );
+        priorities(
+            &m,
+            &[
+                ("a", Priority::Favorite),
+                ("b", Priority::Favorite),
+                ("c", Priority::Favorite),
+            ],
+        );
+        m.manual("a").unwrap();
+        m.use_measurements(&json!({"c":-1,"d":400}));
+        f.set("a", &[-1]);
+        f.set("VPN", &[-1, 50]);
+        due(&m);
+        due(&m);
+        assert_eq!(*f.selected.lock().unwrap(), ["a", "b", "c"]);
+        assert_eq!(m.snapshot()["activeId"], "c");
+        assert_eq!(m.snapshot()["pings"]["c"], 50);
+    }
+
     #[test]
     fn timer_survives_manual_and_automatic_exit_changes() {
         let (f, m) = fixture(true);
@@ -683,7 +1091,8 @@ mod tests {
             fn probe(&self, _: &str) -> i64 {
                 10
             }
-            fn select(&self, id: &str) -> Result<(), String> {
+            fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
+                let _ = confirm;
                 if id == "b" {
                     self.entered.send(()).unwrap();
                     self.resume
@@ -925,8 +1334,8 @@ mod tests {
                 }
                 self.0.probe(id)
             }
-            fn select(&self, id: &str) -> Result<(), String> {
-                self.0.select(id)
+            fn select(&self, id: &str, confirm: &mut dyn FnMut() -> bool) -> Result<(), String> {
+                self.0.select(id, confirm)
             }
         }
         let (f, _) = fixture(true);

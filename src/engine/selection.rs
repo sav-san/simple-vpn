@@ -73,6 +73,24 @@ impl Engine {
         Ok(())
     }
 
+    /// Leave the routing engine and direct flows intact, but close the VPN
+    /// path when no eligible exit is available. A rolled-back manual exit
+    /// must not start carrying traffic again behind an offline indicator.
+    pub(crate) fn park(&self) {
+        let _guard = self.selection.lock().unwrap();
+        if self
+            .set_exit("WAIT")
+            .and_then(|_| self.flush_dns())
+            .and_then(|_| self.retire_old_flows("WAIT"))
+            .is_err()
+        {
+            self.stop();
+            return;
+        }
+        self.diagnostics.selected.lock().unwrap().clear();
+        self.diagnostics.incident.store(false, Ordering::Release);
+    }
+
     pub(crate) fn select(&self, id: &str, confirm: impl FnOnce() -> bool) -> Result<(), String> {
         let _guard = self.selection.lock().unwrap();
         let state = self.get("/proxies/VPN", 1200)?;
@@ -84,8 +102,8 @@ impl Engine {
         if old != id {
             let switched = self.set_exit(id).and_then(|()| {
                 if old != "WAIT" {
-                    // The monitor already probed the candidate by name. Check
-                    // the selected route itself before retiring any good flows.
+                    // A fast failover can deliberately skip the named probe.
+                    // Confirm the route itself before retiring any good flows.
                     self.flush_dns()?;
                     if !confirm() {
                         return Err("Новый маршрут не отвечает.".into());

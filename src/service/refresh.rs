@@ -175,10 +175,23 @@ impl Service {
         self: &Arc<Self>,
         mut cfg: V,
         pos: usize,
-        fresh: V,
+        mut fresh: V,
         wanted: bool,
     ) -> R<()> {
         let old = &cfg["groups"][pos];
+        // An update may have waited in the idle queue while the user changed
+        // priorities. Merge only the current local choices by stable exit ID.
+        let saved: HashMap<_, _> = list(&old["servers"])
+            .iter()
+            .map(|s| (text(&s["id"]), Priority::of(s)))
+            .collect();
+        for server in fresh["servers"]
+            .as_array_mut()
+            .ok_or("Нет списка серверов.")?
+        {
+            let priority = saved.get(text(&server["id"])).copied().unwrap_or_default();
+            server["priority"] = json!(priority.key());
+        }
         let id = text(&old["id"]).to_owned();
         let changed = routing_changed(old, &fresh);
         cfg["selectedId"] = refreshed_selection(old, &fresh, &cfg["selectedId"]);
@@ -250,6 +263,50 @@ mod tests {
                 .is_err());
             assert_eq!(svc.inner.lock().unwrap().serial, serial);
             assert_eq!(fs::read(&svc.file).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn priorities_are_local_persistent_and_do_not_restart_the_service() {
+        with_profile(|svc, root| {
+            let state = svc.command("state", V::Null).unwrap();
+            let id = state["groups"][0]["servers"][0]["id"].clone();
+            let serial = svc.inner.lock().unwrap().serial;
+            let file = fs::read(&svc.file).unwrap();
+            for bad in [
+                json!({"id":id,"priority":"default"}),
+                json!({"id":"missing","priority":"blocked"}),
+                json!({"id":id,"priority":null}),
+            ] {
+                assert!(svc.command("priority", bad).is_err());
+                assert_eq!(fs::read(&svc.file).unwrap(), file);
+            }
+            for kind in ["favorite", "normal", "blocked"] {
+                let v = svc
+                    .command("priority", json!({"id":id,"priority":kind}))
+                    .unwrap();
+                assert_eq!(v["groups"][0]["servers"][0]["priority"], kind);
+                assert_eq!(v["groups"][1], state["groups"][1]);
+                assert_eq!(v["selectedId"], state["selectedId"]);
+                assert_eq!(svc.inner.lock().unwrap().serial, serial);
+                let reloaded = Service::load(root.to_owned()).unwrap();
+                let saved = reloaded.command("state", V::Null).unwrap();
+                assert_eq!(saved["groups"], v["groups"]);
+            }
+            {
+                let mut i = svc.inner.lock().unwrap();
+                i.cfg["auto"] = json!(true);
+                i.visible = public(&i.cfg);
+            }
+            let picked = svc.command("pick", id.clone()).unwrap();
+            assert_eq!(picked["selectedId"], id);
+            assert_eq!(picked["auto"], true);
+            assert_eq!(picked["wanted"], false);
+            assert!(Service::load(root.to_owned())
+                .unwrap()
+                .command("state", V::Null)
+                .unwrap()["selectedId"]
+                .is_null());
         });
     }
 
@@ -409,18 +466,24 @@ mod tests {
             svc.refresh_once(
                 |after| after == 0,
                 |url, old| {
-                    let mut next = group("trojan://fake@new.example:443#Netherlands", old)?;
+                    let mut next = group("trojan://fake@new.example:443#Netherlands\ntrojan://fake@proxy.example:443#Russia", old)?;
                     next["url"] = json!(url);
                     Ok(next)
                 },
             );
             assert_eq!(svc.inner.lock().unwrap().refresh.staged.len(), 1);
+            let id = svc.command("state", V::Null).unwrap()["selectedId"].clone();
+            svc.command("priority", json!({"id":id,"priority":"blocked"}))
+                .unwrap();
             svc.refresh_once(|_| false, unexpected);
             assert_eq!(svc.inner.lock().unwrap().serial, serial);
             svc.refresh_once(|_| true, unexpected);
             let i = svc.inner.lock().unwrap();
             assert!(i.refresh.staged.is_empty());
             assert_eq!(i.cfg["groups"][0]["servers"][0]["name"], "Netherlands");
+            assert_eq!(i.cfg["groups"][0]["servers"][0]["priority"], "normal");
+            assert_eq!(i.cfg["groups"][0]["servers"][1]["id"], id);
+            assert_eq!(i.cfg["groups"][0]["servers"][1]["priority"], "blocked");
             assert_eq!(i.serial, serial + 1);
         });
     }

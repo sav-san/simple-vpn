@@ -25,6 +25,10 @@ enum Phase {
     Waiting,
     Online,
     Recovering,
+    Unavailable {
+        recovering: bool,
+        all_blocked: bool,
+    },
 }
 
 // Old monitor threads may finish after a user has stopped or reconfigured the
@@ -133,12 +137,49 @@ impl Session {
             _ => None,
         })
     }
+    /// Report a completed, unsuccessful search once, even across core restarts.
+    /// A user changing the last available server's status changes the reason.
+    pub fn unavailable(&self, all_blocked: bool) {
+        self.update(|phase| {
+            let recovering = match *phase {
+                Phase::Online | Phase::Recovering => true,
+                Phase::Starting | Phase::Waiting => false,
+                Phase::Unavailable {
+                    recovering,
+                    all_blocked: previous,
+                } if previous != all_blocked => recovering,
+                _ => return None,
+            };
+            *phase = Phase::Unavailable {
+                recovering,
+                all_blocked,
+            };
+            Some(if all_blocked {
+                (
+                    "⚠️ Автовыбор недоступен",
+                    "Все серверы исключены из автовыбора.".into(),
+                )
+            } else {
+                (
+                    "⚠️ VPN не подключён",
+                    "Нет интернета или доступных VPN-серверов.".into(),
+                )
+            })
+        })
+    }
     pub fn connected(&self, id: &str, ping: impl Into<Option<i64>>) {
         let ping = ping.into();
         self.update(|phase| {
             let title = match *phase {
-                Phase::Recovering => "✅ Соединение восстановлено",
-                Phase::Starting | Phase::Waiting => "✅ VPN подключён",
+                Phase::Recovering
+                | Phase::Unavailable {
+                    recovering: true, ..
+                } => "✅ Соединение восстановлено",
+                Phase::Starting
+                | Phase::Waiting
+                | Phase::Unavailable {
+                    recovering: false, ..
+                } => "✅ VPN подключён",
                 _ => return None,
             };
             *phase = Phase::Online;
@@ -208,6 +249,60 @@ pub fn listen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exhausted_search_alerts_once_and_preserves_startup_or_recovery() {
+        for recovering in [false, true] {
+            let inbox = Arc::new(Inbox::default());
+            let s = inbox.begin(std::iter::empty());
+            if recovering {
+                s.manual();
+                s.failed();
+                let lost = inbox.next(&V::Null, Duration::ZERO);
+                assert!(lost["title"].as_str().unwrap().contains("потеряно"));
+                assert!(inbox.next(&lost["id"], Duration::ZERO).is_null());
+            }
+            s.unavailable(false);
+            s.unavailable(false);
+            let retry = inbox.begin(std::iter::empty());
+            retry.failed();
+            retry.unavailable(false);
+            let none = inbox.next(&V::Null, Duration::ZERO);
+            assert_eq!(none["connected"], false);
+            assert!(none["detail"].as_str().unwrap().contains("Нет интернета"));
+            assert!(inbox.next(&none["id"], Duration::ZERO).is_null());
+            retry.connected("a", 19);
+            let ok = inbox.next(&V::Null, Duration::ZERO);
+            assert_eq!(ok["connected"], true);
+            assert_eq!(
+                ok["title"],
+                if recovering {
+                    "✅ Соединение восстановлено"
+                } else {
+                    "✅ VPN подключён"
+                }
+            );
+            assert!(inbox.next(&ok["id"], Duration::ZERO).is_null());
+        }
+    }
+
+    #[test]
+    fn all_blocked_is_distinct_from_an_outage() {
+        let inbox = Arc::new(Inbox::default());
+        let s = inbox.begin(std::iter::empty());
+        s.unavailable(true);
+        s.unavailable(true);
+        let blocked = inbox.next(&V::Null, Duration::ZERO);
+        assert_eq!(blocked["connected"], false);
+        assert!(blocked["detail"].as_str().unwrap().contains("исключены"));
+        assert!(inbox.next(&blocked["id"], Duration::ZERO).is_null());
+        s.unavailable(false);
+        let none = inbox.next(&V::Null, Duration::ZERO);
+        assert!(none["detail"].as_str().unwrap().contains("Нет интернета"));
+        inbox.reset();
+        s.unavailable(true);
+        assert!(inbox.next(&V::Null, Duration::ZERO).is_null());
+    }
+
     #[test]
     fn one_pair_across_multiple_core_restarts_and_dropped_requests() {
         let inbox = Arc::new(Inbox::default());

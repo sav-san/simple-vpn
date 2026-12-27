@@ -99,6 +99,8 @@ struct Preview {
     options: Vec<Value>,
     refresh_requests: Vec<Value>,
     protection_requests: Vec<Value>,
+    priority_requests: Vec<Value>,
+    picks: Vec<Value>,
 }
 
 impl Preview {
@@ -120,6 +122,10 @@ impl Preview {
                     self.refresh_requests.push(data);
                 } else if cmd == "killSwitch" {
                     self.protection_requests.push(data);
+                } else if cmd == "priority" {
+                    self.priority_requests.push(data);
+                } else if cmd == "pick" {
+                    self.picks.push(data);
                 }
                 self.actions.push(cmd.to_string())
             });
@@ -176,16 +182,33 @@ impl Preview {
                     );
                 }
             }
-            assert!(
-                canvas.pixels().filter(|p| p[0] > 180).count() > 2000,
-                "missing UI content"
-            );
+            let bright = canvas.pixels().filter(|p| p[0] > 180).count();
             let dir = std::env::var_os("SIMPLEVPN_PREVIEW_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("target"));
             canvas
                 .save(dir.join(format!("SimpleVPN-Rust{name}.png")))
                 .unwrap();
+            if name == "-PriorityMenu" {
+                // A compact modal dims the rest of the window. Verify each
+                // option is actually drawn rather than counting the backdrop.
+                for label in [
+                    "Приоритет сервера",
+                    "Избранный",
+                    "Обычный",
+                    "Заблокированный",
+                ] {
+                    let center = self.center(label);
+                    let top = center.y as u32 - 9;
+                    let lit = (top..top + 18)
+                        .flat_map(|y| (310..700).map(move |x| (x, y)))
+                        .filter(|&(x, y)| canvas.get_pixel(x, y)[0] > 180)
+                        .count();
+                    assert!(lit > 60, "missing menu label {label}");
+                }
+            } else {
+                assert!(bright > 2000, "missing UI content {name} ({bright})");
+            }
         }
         for id in output.textures_delta.free {
             self.textures.remove(&id);
@@ -231,6 +254,10 @@ impl Preview {
     }
 
     fn click(&mut self, state: &Value, data: &Value, pos: Pos2) {
+        self.click_with(state, data, pos, PointerButton::Primary);
+    }
+
+    fn click_with(&mut self, state: &Value, data: &Value, pos: Pos2, button: PointerButton) {
         for pressed in [true, false] {
             self.frame(
                 state,
@@ -239,7 +266,7 @@ impl Preview {
                     Event::PointerMoved(pos),
                     Event::PointerButton {
                         pos,
-                        button: PointerButton::Primary,
+                        button,
                         pressed,
                         modifiers: Default::default(),
                     },
@@ -269,7 +296,7 @@ fn fixture(now: u64) -> Value {
     let servers:Vec<_>=names.iter().zip([23,36,39,47,51,55,60,74,89,101]).enumerate().map(|(i,(name,ping))|{
         let id=format!("s{i}");
         pings[&id]=json!(ping);
-        json!({"id":id,"name":name,"protocol":"vless","transport":"tcp","security":"Reality","core":"Xray","eligible":true})
+        json!({"id":id,"name":name,"protocol":"vless","transport":"tcp","security":"Reality","core":"Xray","priority":"normal"})
     }).collect();
     json!({
         "groups":[{"id":"g0","title":"Europe Network","updated":now,"servers":servers,"remote":true,
@@ -280,6 +307,83 @@ fn fixture(now: u64) -> Value {
         "rules":[{"kind":"folder","path":r"C:\Users\Alex\AppData\Local\Chat","action":"direct"}],
         "logs":[],"check":{"kind":"health","started":now-3800,"finished":now-3500,"nextAt":now+296500}
     })
+}
+
+fn exercise_priorities(render: bool) {
+    let mut state = fixture(crate::now());
+    let servers = state["groups"][0]["servers"].as_array_mut().unwrap();
+    servers.truncate(7);
+    servers[0]["priority"] = json!("favorite");
+    servers[1]["priority"] = json!("blocked");
+    servers[2].as_object_mut().unwrap().remove("priority");
+    servers[4]["priority"] = json!("favorite");
+    servers[6]["priority"] = json!("blocked");
+    state["pings"]["s5"] = json!(19);
+
+    let mut app = Preview::default();
+    let data = Value::Null;
+    app.frame(&state, &data, vec![], None);
+    app.frame(&state, &data, vec![], render.then_some("-Priorities"));
+    assert!(app.center("Germany").y < app.center("Estonia").y);
+    assert!(app.center("Estonia").y < app.center("Finland").y);
+    assert!(app.center("Finland").y < app.center("Sweden").y);
+    app.click_label(&state, "Sweden");
+    assert_eq!(
+        app.picks,
+        vec![json!("s1")],
+        "manual selection even in Auto"
+    );
+
+    let action = pos2(491., app.center("Sweden").y);
+    app.click(&state, &data, action);
+    app.frame(&state, &data, vec![], render.then_some("-PriorityMenu"));
+    app.click_label(&state, "Избранный");
+    assert_eq!(
+        app.priority_requests,
+        vec![json!({"id":"s1","priority":"favorite"})]
+    );
+    state["groups"][0]["servers"][1]["priority"] = json!("favorite");
+    app.ui.receive("priority", state.clone());
+    app.frame(&state, &data, vec![], None);
+    assert!(app.center("Sweden").y < app.center("Germany").y);
+
+    app.click(&state, &data, pos2(500., 113.));
+    app.click_label(&state, "Сортировать по задержке");
+    assert!(app.center("Germany").y < app.center("Finland").y);
+    assert!(app.center("Finland").y < app.center("Estonia").y);
+    assert!(app.center("Netherlands").y < app.center("Poland").y);
+
+    state["auto"] = json!(false);
+    for (label, kind) in [("Обычный", "normal"), ("Заблокированный", "blocked")]
+    {
+        app.click_with(
+            &state,
+            &data,
+            app.center("Sweden"),
+            PointerButton::Secondary,
+        );
+        app.click_label(&state, label);
+        assert_eq!(
+            app.priority_requests.last(),
+            Some(&json!({"id":"s1","priority":kind}))
+        );
+        state["groups"][0]["servers"][1]["priority"] = json!(kind);
+        app.ui.receive("priority", state.clone());
+        app.frame(&state, &data, vec![], None);
+    }
+    assert!(app.center("Netherlands").y < app.center("Sweden").y);
+    assert_eq!(app.picks.len(), 1, "editing priority must not connect");
+}
+
+#[test]
+fn server_priorities_and_manual_pick() {
+    exercise_priorities(false);
+}
+
+#[test]
+#[ignore = "software rasterization of the server list and priority picker"]
+fn priorities_preview() {
+    exercise_priorities(true);
 }
 
 #[test]
@@ -418,7 +522,7 @@ fn preview() {
         "auto needs confirmation before activation"
     );
     app.frame(&state, &data, vec![], Some("-Auto"));
-    app.click(&state, &data, pos2(644., 401.));
+    app.click_label(&state, "Включить");
     assert_eq!(app.options.len(), 2);
     assert_eq!(app.options[1]["auto"], true);
     for key in ["rules", "defaultRoute", "mode"] {
