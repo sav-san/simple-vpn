@@ -98,6 +98,7 @@ struct Preview {
     actions: Vec<String>,
     options: Vec<Value>,
     refresh_requests: Vec<Value>,
+    imports: Vec<Value>,
     protection_requests: Vec<Value>,
     priority_requests: Vec<Value>,
     picks: Vec<Value>,
@@ -120,6 +121,8 @@ impl Preview {
                     self.options.push(data);
                 } else if cmd == "refreshHours" {
                     self.refresh_requests.push(data);
+                } else if cmd == "import" {
+                    self.imports.push(data);
                 } else if cmd == "killSwitch" {
                     self.protection_requests.push(data);
                 } else if cmd == "priority" {
@@ -483,6 +486,88 @@ fn unavailable_service_does_not_look_like_a_new_install() {
     app.frame(&empty, &data, vec![], None);
     app.center("Добавьте первый сервер");
     app.center("Добавить сервер");
+}
+
+#[test]
+fn list_refresh_cannot_close_a_new_import_or_release_its_pending_state() {
+    let mut app = Preview::default();
+    let state = fixture(crate::now());
+    let data = Value::Null;
+    app.frame(&state, &data, vec![], None);
+    let title = app.center("Europe Network");
+    app.click(&state, &data, pos2(461., title.y + 9.));
+    assert_eq!(app.actions, ["refresh"]);
+    app.click(&state, &data, pos2(32., 99.));
+    let draft = json!("https://example.test/unsaved");
+    app.ui.receive("paste", draft.clone());
+    app.ui.receive("refresh", state.clone());
+    app.frame(&state, &data, vec![], None);
+    app.center("Добавить сервер");
+    app.click_label(&state, "Добавить");
+    assert_eq!(app.imports, [draft]);
+    app.ui.receive("refreshError", json!("Ошибка обновления"));
+    app.frame(&state, &data, vec![], None);
+    app.center("Проверяем профиль…");
+    app.click_label(&state, "Добавить");
+    assert_eq!(app.imports.len(), 1);
+}
+
+#[test]
+fn external_imports_wait_for_group_refresh_then_require_confirmation_in_order() {
+    let mut app = Preview::default();
+    let mut state = fixture(crate::now());
+    let data = Value::Null;
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(492., 172.));
+    let first = json!("https://example.test/first");
+    let second = json!("https://example.test/second");
+    app.ui.receive("import-url", first.clone());
+    app.frame(&state, &data, vec![], None);
+    app.center("Удалить группу");
+    app.click_label(&state, "Обновить подписку");
+    assert_eq!(app.actions, ["refreshGroup"]);
+    app.ui.receive("refreshGroup", state.clone());
+    for _ in 0..3 {
+        app.frame(&state, &data, vec![], None);
+    }
+    app.center("Добавить сервер");
+    assert!(app.imports.is_empty());
+    app.ui.receive("import-url", second.clone());
+    app.ui.receive("import-url", second.clone());
+    app.click_label(&state, "Добавить");
+    assert_eq!(app.imports, [first.clone()]);
+    state["groups"][0]["skipped"] = json!(1);
+    app.ui.receive("import", state.clone());
+    for _ in 0..3 {
+        app.frame(&state, &data, vec![], None);
+    }
+    app.click_label(&state, "Понятно");
+    assert_eq!(app.imports.len(), 1);
+    app.click_label(&state, "Добавить");
+    assert_eq!(app.imports, [first, second]);
+    state["groups"][0]["skipped"] = json!(0);
+    app.ui.receive("import", state.clone());
+    app.frame(&state, &data, vec![], None);
+    assert!(!app.labels.iter().any(|(s, _)| s == "Добавить сервер"));
+}
+
+#[test]
+fn closing_a_busy_dialog_reveals_queued_link_without_submitting_it() {
+    let mut app = Preview::default();
+    let state = fixture(crate::now());
+    let data = Value::Null;
+    app.frame(&state, &data, vec![], None);
+    app.click(&state, &data, pos2(492., 172.));
+    let link = json!("https://example.test/link");
+    app.ui.receive("import-url", link.clone());
+    app.click(&state, &data, pos2(780., 342.));
+    for _ in 0..3 {
+        app.frame(&state, &data, vec![], None);
+    }
+    app.center("Добавить сервер");
+    assert!(app.imports.is_empty());
+    app.click_label(&state, "Добавить");
+    assert_eq!(app.imports, [link]);
 }
 
 #[test]
@@ -1097,4 +1182,34 @@ fn short_window_reveals_site_actions_when_expanded() {
         .ctx
         .memory(|m| m.area_rect(egui::Id::new(("modal", "site"))))
         .is_some());
+}
+
+#[test]
+fn direct_only_split_routes_do_not_claim_an_active_vpn_session() {
+    let mut state = fixture(crate::now());
+    state["defaultRoute"] = json!("direct");
+    let mut app = Preview::default();
+    let check = |app: &mut Preview, state: &Value, direct: bool| {
+        app.frame(state, &Value::Null, vec![], None);
+        let visible = |text: &str| app.labels.iter().any(|(s, _)| s == text);
+        assert_eq!(visible("Напрямую"), direct);
+        assert_eq!(visible("Трафик приложений идёт напрямую"), direct);
+        assert_eq!(visible("Подключено"), !direct);
+        let timer = app
+            .labels
+            .iter()
+            .any(|(s, _)| s.len() == 8 && s.as_bytes()[2] == b':' && s.as_bytes()[5] == b':');
+        assert_eq!(timer, !direct);
+    };
+    // A direct-only folder and no rules at all have the same effect.
+    check(&mut app, &state, true);
+    state["rules"] = json!([]);
+    check(&mut app, &state, true);
+    state["rules"] = json!([{"kind":"site","action":"vpn","path":"https://example.org"}]);
+    check(&mut app, &state, false);
+    // Global modes ignore the stored rule list and mixed-mode fallback.
+    state["mode"] = json!("direct");
+    check(&mut app, &state, true);
+    state["mode"] = json!("vpn");
+    check(&mut app, &state, false);
 }

@@ -164,6 +164,15 @@ pub fn sorted_rules(rules: &V) -> Result<V, String> {
     Ok(V::Array(out))
 }
 
+/// Only application routes determine the session indicator. DNS and health
+/// checks can still use the selected exit even when no app traffic uses it.
+pub(crate) fn direct_only(cfg: &V) -> bool {
+    cfg["mode"] == "direct"
+        || (cfg["mode"] == "mixed"
+            && cfg["defaultRoute"] == "direct"
+            && !crate::kill::has_vpn_route(cfg))
+}
+
 fn tag(route: &str) -> &'static str {
     if route == "vpn" {
         "VPN"

@@ -145,19 +145,32 @@ pub(crate) fn spider_path(input: &str) -> Option<&str> {
     origin_path(input)
 }
 
+fn check_authority(authority: &str) -> Option<&str> {
+    let u = Url::parse(&format!("https://{}/", field(authority)?)).ok()?;
+    if authority.contains(['/', '\\', '?', '#', '@'])
+        || authority.chars().any(char::is_whitespace)
+        || u.port() == Some(0)
+    {
+        return None;
+    }
+    host(u.host_str()?)?;
+    Some(authority)
+}
+
+pub(crate) fn grpc_authority(value: &str) -> Option<&str> {
+    // gRPC sends this value verbatim as the HTTP/2 :authority header.
+    if !value.is_ascii() || value.contains('%') || value.ends_with(':') {
+        return None;
+    }
+    check_authority(value)
+}
+
 pub(crate) fn xhttp(path: &str, authority: &str, mode: &str) -> Option<Value> {
     if !matches!(mode, "auto" | "packet-up" | "stream-up" | "stream-one") {
         return None;
     }
     if !authority.is_empty() {
-        let u = Url::parse(&format!("https://{}/", field(authority)?)).ok()?;
-        if authority.contains(['/', '\\', '?', '#', '@'])
-            || authority.chars().any(char::is_whitespace)
-            || u.port() == Some(0)
-        {
-            return None;
-        }
-        host(u.host_str()?)?;
+        check_authority(authority)?;
     }
     Some(json!({"path":origin_path(path)?,"host":authority,"mode":mode}))
 }
@@ -321,7 +334,12 @@ fn configure(out: &mut Value, q: &Params, mode: &str) -> Option<()> {
             t
         }
         "grpc" if param(q, &["mode"], "gun") == "gun" => {
-            json!({"type":kind,"service_name":field(param(q,&["serviceName"],""))?})
+            let mut t = json!({"type":kind,"service_name":field(param(q,&["serviceName"],""))?});
+            let name = param(q, &["authority"], "");
+            if !name.is_empty() {
+                t["authority"] = json!(grpc_authority(name)?);
+            }
+            t
         }
         "httpupgrade" => json!({"type":kind,"path":path,"host":authority}),
         "http" | "h2" => {
@@ -537,6 +555,11 @@ fn link(line: &str) -> Option<Value> {
         out["password"] = json!(field(&user)?);
     }
     configure(&mut out, &q, mode)?;
+    if out["transport"].get("authority").is_some() {
+        // Only Xray supports this field. Skip an incompatible record rather
+        // than passing an unknown field to sing-box and losing the whole list.
+        crate::xray_out::outbound(&out).ok()??;
+    }
     Some(server(&name, out))
 }
 
@@ -685,7 +708,11 @@ fn xray(profile: &Value) -> Option<Value> {
             return None;
         }
     }
-    only(tls, &keys)?;
+    // Xray defaults an omitted tlsSettings to an empty object. An explicit
+    // value still has to be a valid object, as does required realitySettings.
+    if mode == "reality" || stream.get(&tls_key).is_some() {
+        only(tls, &keys)?;
+    }
     q.extend(copy_params(
         tls,
         &[
@@ -1079,6 +1106,86 @@ mod tests {
     }
 
     #[test]
+    fn grpc_authority_survives_import_and_remains_distinct_from_sni() {
+        let link = format!(
+            "{}?type=grpc&security=tls&sni=front.example&serviceName=api",
+            vless_link()
+        );
+        for (encoded, expected) in [
+            ("backend.example", "backend.example"),
+            ("backend.example%3A8443", "backend.example:8443"),
+            ("%5B2001%3Adb8%3A%3A1%5D%3A443", "[2001:db8::1]:443"),
+        ] {
+            let group = parse(&format!("{link}&authority={encoded}")).unwrap();
+            assert_eq!(group["skipped"], 0);
+            let saved = &group["servers"][0]["outbound"];
+            assert_eq!(saved["transport"]["authority"], expected);
+            let x = outbound(saved).unwrap().unwrap();
+            assert_eq!(x["settings"]["address"], "example.org");
+            let stream = &x["streamSettings"];
+            assert_eq!(stream["tlsSettings"]["serverName"], "front.example");
+            assert_eq!(
+                stream["grpcSettings"],
+                json!({"authority":expected, "serviceName":"api"})
+            );
+        }
+        let mut plain = parse(&link).unwrap()["servers"][0]["outbound"].take();
+        let x = outbound(&plain).unwrap().unwrap();
+        assert_eq!(
+            x["streamSettings"]["grpcSettings"],
+            json!({"serviceName":"api"})
+        );
+        for invalid in [
+            "user@host",
+            "bad%0d%0aheader",
+            "bad%20host",
+            "host%2Fpath",
+            "host:0",
+            "host:65536",
+            "host:",
+            "host%3Fquery",
+        ] {
+            assert!(parse(&format!("{link}&authority={invalid}")).is_err());
+            plain["transport"]["authority"] = json!(decode(invalid).unwrap());
+            assert!(outbound(&plain).is_err());
+        }
+        let unsupported = format!("{}?type=grpc&authority=backend.example", vless_link());
+        let group = parse(&format!("{unsupported}\n{link}")).unwrap();
+        assert_eq!(group["skipped"], 1);
+        assert_eq!(group["servers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn xray_omitted_tls_settings_use_defaults_without_weakening_validation() {
+        let mut p = json!({"protocol":"vless",
+            "settings":{"address":"example.org","port":443,"id":ID,"encryption":"none"},
+            "streamSettings":{"security":"tls","network":"tcp"}});
+        let omitted = parse(&p.to_string()).unwrap();
+        let normalized = &omitted["servers"][0]["outbound"];
+        assert_eq!(normalized["tls"], json!({"enabled":true}));
+        let x = outbound(normalized).unwrap().unwrap();
+        assert_eq!(x["streamSettings"]["security"], "tls");
+        assert_eq!(
+            x["streamSettings"]["tlsSettings"],
+            json!({"serverName":"example.org"})
+        );
+        p["streamSettings"]["tlsSettings"] = json!({});
+        assert_eq!(omitted, parse(&p.to_string()).unwrap());
+        for invalid in [
+            Value::Null,
+            json!(false),
+            json!([]),
+            json!({"allowInsecure":true}),
+            json!({"certificates":[]}),
+        ] {
+            p["streamSettings"]["tlsSettings"] = invalid;
+            assert!(parse(&p.to_string()).is_err());
+        }
+        p["streamSettings"] = json!({"network":"tcp","security":"reality"});
+        assert!(parse(&p.to_string()).is_err());
+    }
+
+    #[test]
     fn xray_validates_generated_outbounds() {
         let Some(binary) = std::env::var_os("XRAY") else {
             return;
@@ -1089,6 +1196,8 @@ mod tests {
             "trojan://password@example.org:443".to_owned(),
             "trojan://password@example.org:443?type=grpc&serviceName=tunnel&sni=example.net"
                 .to_owned(),
+            format!("{}?type=grpc&security=tls&sni=front.example&serviceName=api&authority=backend.example%3A8443", vless_link()),
+            format!("{}?security=tls", vless_link()),
             format!("{}?type=httpupgrade&security=tls", vless_link()),
             format!("{}?type=ws&security=tls&fp=firefox", vless_link()),
             format!(

@@ -155,7 +155,7 @@ impl Ui {
             && state["activeId"].is_string()
             && !matches!(s(&state["phase"]), "offline" | "stopped")
             && disconnected.is_empty();
-        let direct = state["mode"] == "direct";
+        let direct = crate::config::direct_only(state);
         let session = active && !direct && proxy_error.is_empty();
         let switching = session && state["phase"] == "switching";
         let online = session && !switching;

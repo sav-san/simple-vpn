@@ -77,6 +77,10 @@ fn disconnected_ping_uses_each_vless_exit_without_connecting() {
 
 fn connect_to_test_exit(svc: &Arc<Service>, id: &str) {
     svc.command("pick", json!(id)).unwrap();
+    connect_and_expect(svc, id);
+}
+
+fn connect_and_expect(svc: &Arc<Service>, id: &str) {
     svc.command("connect", V::Null).unwrap();
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -165,5 +169,39 @@ fn disconnected_secondary_ping_can_be_selected_and_connected_through_vless() {
     let secondary = svc.command("pick", json!("fallback")).unwrap();
     assert_eq!(secondary["activeId"], "fallback");
     assert_eq!(secondary["phase"], "online");
+    svc.shutdown();
+}
+
+#[test]
+fn disconnected_manual_pick_survives_route_edits_for_one_real_connection() {
+    let Some((mut peers, svc)) = local_vless() else {
+        return;
+    };
+    let mut cfg = svc.inner.lock().unwrap().cfg.clone();
+    cfg["auto"] = json!(true);
+    cfg["connection"] = json!("proxy");
+    cfg["mode"] = json!("vpn");
+    svc.commit(cfg, true, false).unwrap();
+    writeln!(peers.0.stdin.as_mut().unwrap(), "release").unwrap();
+
+    // "fallback" is explicitly blocked from automatic selection.
+    let mut options = svc.command("pick", json!("fallback")).unwrap();
+    options["mode"] = json!("mixed");
+    options["defaultRoute"] = json!("vpn");
+    let mut state = svc.command("options", options).unwrap();
+    assert_eq!(state["selectedId"], "fallback");
+    state["rules"] = json!([{"kind":"site","path":"https://news.example","action":"direct"}]);
+    let state = svc.command("options", state).unwrap();
+    assert_eq!(state["selectedId"], "fallback");
+    assert_eq!(state["wanted"], false);
+    connect_and_expect(&svc, "fallback");
+
+    svc.command("stop", V::Null).unwrap();
+    connect_and_expect(&svc, "ok");
+    svc.command("stop", V::Null).unwrap();
+    svc.command("pick", json!("fallback")).unwrap();
+    let after = svc.command("delete", json!("test")).unwrap();
+    assert!(after["selectedId"].is_null());
+    assert!(svc.inner.lock().unwrap().manual_next.is_none());
     svc.shutdown();
 }

@@ -1,6 +1,8 @@
 //! Translate the app's normalized profile, including saved sing-box records,
 //! into one Xray outbound. Never copy subscription JSON into the core config.
-use crate::profiles::{field, fingerprint, host, spider_path, valid_reality, xhttp};
+use crate::profiles::{
+    field, fingerprint, grpc_authority, host, spider_path, valid_reality, xhttp,
+};
 use serde_json::{json, Value};
 
 const INVALID: &str = "Некорректные параметры сервера Xray. Обновите подписку.";
@@ -103,7 +105,11 @@ fn stream_settings(t: &Value, network: &str) -> Option<Value> {
                 json!({"path":path,"host":field(t["headers"]["Host"].as_str().unwrap_or(""))?});
         }
         "grpc" => {
-            stream["grpcSettings"] = json!({"serviceName":field(t["service_name"].as_str()?)?})
+            let mut grpc = json!({"serviceName":field(t["service_name"].as_str()?)?});
+            if let Some(value) = t.get("authority") {
+                grpc["authority"] = json!(grpc_authority(value.as_str()?)?);
+            }
+            stream["grpcSettings"] = grpc;
         }
         "httpupgrade" => {
             stream["httpupgradeSettings"] =

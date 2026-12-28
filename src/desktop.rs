@@ -45,6 +45,7 @@ fn launch_url() -> V {
 }
 fn action(cmd: &str, mut data: V) -> std::result::Result<V, String> {
     match cmd {
+        "refreshGroup" => channel::request(&windows::endpoint(), "refresh", data),
         "processes" => {
             windows::processes().map_err(|_| "Не удалось получить список процессов.".into())
         }
@@ -188,6 +189,7 @@ impl Window {
                     let started = Instant::now();
                     match action(&command, data) {
                         Ok(value) => w.reply(&command, value, started),
+                        Err(e) if command == "refresh" => w.event("refreshError", json!(e)),
                         Err(e) if command == "options" => {
                             w.event("optionsError", json!(e));
                             let _ = w.refresh.try_send(());

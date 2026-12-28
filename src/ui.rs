@@ -5,7 +5,7 @@ use crate::service::REFRESH_HOURS;
 use eframe::egui;
 use egui::*;
 use serde_json::{json, Value as V};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 mod charts;
 mod dial;
@@ -91,6 +91,9 @@ fn settings(v: &V, key: &str, value: V) -> V {
     // Keep application and site rules editable while enforcing the capture
     // requirements of the resulting rule set, including the first site.
     if v["killSwitch"] == true {
+        // Distinguish an explicit mode choice from a temporary site proxy,
+        // including edits queued before the service returns the restored mode.
+        options["connectionEdited"] = json!(key == "connection");
         options["localDns"] = json!(false);
         if options["connection"] == "proxy" || crate::kill::needs_proxy(&options) {
             options["connection"] = json!("both");
@@ -326,6 +329,7 @@ pub struct Ui {
     rule_groups: rules::Groups,
     edits: rules::Edits,
     dialog: &'static str,
+    import_links: VecDeque<String>,
     target: String,
     editor: String,
     route: String,
@@ -387,10 +391,26 @@ impl Ui {
                 self.editor = s(&data).to_owned()
             }
             "processes" if self.dialog == "processes" => self.processes = data,
-            "import-url" if self.dialog.is_empty() => {
-                self.open("add");
-                self.editor = s(&data).to_owned();
+            "import-url" => {
+                let V::String(link) = data else { return };
+                if link.trim().is_empty()
+                    || (self.dialog == "add" && self.editor == link)
+                    || self.import_links.contains(&link)
+                {
+                    return;
+                }
+                self.import_links.push_back(link);
             }
+            // The refresh icon doesn't own a dialog. Its completion may
+            // arrive while an unrelated form is being edited or submitted.
+            "refresh" | "refreshGroup" => {
+                if cmd == "refreshGroup" && self.dialog == "group" {
+                    self.pending = false;
+                    self.open("");
+                }
+                self.notify("Подписка обновлена");
+            }
+            "refreshError" => self.notify(s(&data)),
             "refreshHours" => self.pending = false,
             "killSwitch" => {
                 self.pending = false;
@@ -399,7 +419,7 @@ impl Ui {
                 // stops reporting a confirmed state after the change.
                 self.toast = None;
             }
-            "import" | "refresh" | "delete" | "options" | "priority" => {
+            "import" | "delete" | "options" | "priority" => {
                 self.pending = false;
                 self.open("");
                 if cmd == "import" {
@@ -423,9 +443,6 @@ impl Ui {
                         self.notify("Серверы добавлены")
                     }
                 }
-                if cmd == "refresh" {
-                    self.notify("Подписка обновлена");
-                }
             }
             _ => {}
         }
@@ -436,6 +453,14 @@ impl Ui {
         // page is open or the window has been hidden in the tray.
         self.edits.flush(send);
         self.pending |= self.edits.latest().is_some();
+        // A protocol link is only a draft. Wait for the previous form,
+        // including a possible import summary, and never submit it here.
+        if self.dialog.is_empty() && !self.pending {
+            if let Some(link) = self.import_links.pop_front() {
+                self.open("add");
+                self.editor = link;
+            }
+        }
         if !self.initialized {
             self.initialized = true;
             if let Ok(ico) = image::load_from_memory_with_format(
@@ -556,7 +581,9 @@ impl Ui {
                 }
                 self.navigation(ui, h, t);
                 if let Some((when, msg)) = &self.toast {
-                    if when.elapsed().as_millis() < 9000 && self.dialog.is_empty() {
+                    if when.elapsed().as_millis() >= 9000 {
+                        self.toast = None;
+                    } else if self.dialog.is_empty() {
                         let g = ui.painter().layout(
                             msg.clone(),
                             FontId::proportional(14.),
@@ -571,8 +598,6 @@ impl Ui {
                         outline(ui.painter(), r, 8, t.edge);
                         ui.painter().galley(r.min + vec2(18., 12.), g, t.text);
                         ctx.request_repaint_after(Duration::from_millis(500));
-                    } else {
-                        self.toast = None
                     }
                 }
             });
@@ -1095,7 +1120,7 @@ impl Ui {
                         if let Some(delay) = state["pings"][key].as_i64() {
                             let color = if state["activeId"] == key
                                 && state["phase"] == "online"
-                                && state["mode"] != "direct"
+                                && !crate::config::direct_only(state)
                                 && s(&state["disconnected"]).is_empty()
                                 && s(&state["proxyError"]).is_empty()
                             {

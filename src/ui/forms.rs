@@ -994,7 +994,7 @@ impl Ui {
                             if full(ui,"Обновить подписку","refresh","primary",t){
                                 self.pending=true;
                                 self.message="Получаем подписку…".into();
-                                send("refresh",json!(self.target));
+                                send("refreshGroup",json!(self.target));
                             }
                             ui.add_space(10.);
                         }

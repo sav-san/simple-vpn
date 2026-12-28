@@ -179,6 +179,13 @@ fn group(input: &str, old: &V) -> R<V> {
             .unwrap_or_else(|| json!(&hash[..20]));
         items.push(s);
     }
+    if items
+        .iter()
+        .any(|server| server["outbound"]["transport"]["type"] == "grpc")
+    {
+        // Old subscriptions did not distinguish gRPC authorities.
+        g["grpcAuthorityParsed"] = json!(true);
+    }
     g["servers"] = V::Array(items);
     g["id"] = json!(gid);
     g["updated"] = json!(now());
@@ -269,7 +276,7 @@ impl Inner {
         cfg
     }
     fn direct(&self) -> bool {
-        !self.protection.enabled && self.cfg["mode"] == "direct"
+        !self.protection.enabled && crate::config::direct_only(&self.cfg)
     }
     fn proxy_wanted(&self) -> bool {
         if self.closing || self.uninstall_until > now() {
@@ -327,6 +334,7 @@ impl Inner {
         self.stop_engine()
     }
     fn stop_manually(&mut self) {
+        self.manual_next = None;
         self.halt();
         self.log("Отключено вручную")
     }
@@ -345,7 +353,6 @@ impl Inner {
         self.wanted = false;
         self.signal = "";
         self.no_nodes = false;
-        self.manual_next = None;
         if let Some(l) = self.live.take() {
             let snap = l.monitor.snapshot();
             merge(&mut self.pings, &snap["pings"]);
@@ -639,7 +646,7 @@ impl Service {
             i.pending = json!({"phase":"offline","reason":"Сначала добавьте сервер."});
             return;
         }
-        i.notices = if auto && cfg["mode"] != "direct" {
+        i.notices = if auto && !crate::config::direct_only(&cfg) {
             Some(i.inbox.begin(
                 servers(&cfg).map(|s| (text(&s["id"]).to_owned(), text(&s["name"]).to_owned())),
             ))
@@ -822,6 +829,11 @@ impl Service {
             i.protection.legacy = false;
         }
         let resume = i.no_nodes && next["auto"] == true;
+        // A pending click belongs to the next connection, not the current
+        // engine. Never transfer it to a replacement when its server vanishes.
+        if next["auto"] != true || next["selectedId"].as_str() != i.manual_next.as_deref() {
+            i.manual_next = None;
+        }
         if reload {
             i.cancel_test();
             i.halt();
@@ -1010,6 +1022,7 @@ impl Service {
                 }
                 let legacy = strict && self.inner.lock().unwrap().protection.legacy;
                 let migrate = legacy && data["mode"] == "mixed";
+                let had_site_proxy = strict && !legacy && kill::needs_proxy(&cfg);
                 if strict && !kill::compatible(&data) {
                     return Err(kill::CONFLICT.into());
                 }
@@ -1031,10 +1044,15 @@ impl Service {
                     }
                 }
                 if let Some(connection) = data.get("connection") {
-                    if !(strict
+                    // Older clients send the effective mode even when removing
+                    // the last site. A queued edit can echo that override too.
+                    let forced = strict
                         && connection == "both"
-                        && (cfg["connection"] == "proxy" || kill::needs_proxy(&data)))
-                    {
+                        && (cfg["connection"] == "proxy"
+                            || had_site_proxy
+                            || kill::needs_proxy(&data)
+                            || data["connectionEdited"] == false);
+                    if !forced {
                         cfg["connection"] = connection.clone();
                     }
                 }
@@ -1175,9 +1193,10 @@ impl Service {
             self.run(&mut i)
         }
         self.ensure_standby(&mut i);
+        let direct = i.direct();
         let marker = i.live.as_ref().and_then(|l| {
             let s = l.monitor.snapshot();
-            if i.direct() || s["phase"] == "offline" {
+            if direct || s["phase"] == "offline" {
                 None
             } else {
                 s["activeId"].as_str().map(String::from)
@@ -1193,7 +1212,11 @@ impl Service {
                 i.log(&format!("Подключено · {n}"));
                 i.backoff = 2000
             } else if i.wanted {
-                i.log("Соединение прервано")
+                i.log(if direct {
+                    "Трафик приложений идёт напрямую"
+                } else {
+                    "Соединение прервано"
+                })
             }
             i.last = json!(marker);
             self.traffic.lock().unwrap().mark(name);
@@ -1203,7 +1226,7 @@ impl Service {
         if let Some(l) = &i.live {
             let monitor = l.monitor.clone();
             let engine = l.engine.clone();
-            if source.is_empty() && engine.take_incident() && !i.direct() {
+            if source.is_empty() && engine.take_incident() && !direct {
                 source = "dial"
             }
             drop(i);
@@ -1230,7 +1253,7 @@ impl Service {
         };
         let info = engine
             .as_ref()
-            .filter(|_| cfg["mode"] != "direct")
+            .filter(|_| !crate::config::direct_only(&cfg))
             .and_then(|e| e.connections().ok());
         let session = if engine.is_some() { serial } else { 0 };
         let signal =
@@ -1397,6 +1420,49 @@ mod tests {
         svc.shutdown();
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn temporary_site_proxy_preserves_the_chosen_capture_mode() {
+        for preferred in ["tun", "both", "proxy"] {
+            let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            fs::create_dir_all(root.join("private")).unwrap();
+            let file = root.join("private/settings.json");
+            let mut cfg = empty();
+            cfg["connection"] = json!(preferred);
+            channel::atomic(&file, &cfg).unwrap();
+            let svc = Service::load(root.clone()).unwrap();
+            svc.inner.lock().unwrap().protection.enabled = true;
+            let mut state = svc.command("state", V::Null).unwrap();
+            let initial = state["connection"].clone();
+            state["rules"] = json!([{"kind":"site","action":"vpn","path":"https://news.example"}]);
+            state["connection"] = json!("both");
+            let mut with_site = svc.command("options", state).unwrap();
+            assert_eq!(with_site["connection"], "both");
+            assert_eq!(svc.inner.lock().unwrap().cfg["connection"], preferred);
+            with_site["rules"] = json!([]);
+            let restored = svc.command("options", with_site.clone()).unwrap();
+            assert_eq!(restored["connection"], initial);
+            // A second queued edit might still echo the previous effective mode.
+            with_site["tunStack"] = json!("gvisor");
+            with_site["connectionEdited"] = json!(false);
+            let restored = svc.command("options", with_site).unwrap();
+            assert_eq!(restored["connection"], initial);
+            assert_eq!(restored["tunStack"], "gvisor");
+            let reloaded = Service::load(root.clone()).unwrap();
+            assert_eq!(
+                reloaded.command("state", V::Null).unwrap()["connection"],
+                preferred
+            );
+            if preferred == "tun" {
+                let mut explicit = restored;
+                explicit["connection"] = json!("both");
+                explicit["connectionEdited"] = json!(true);
+                svc.command("options", explicit).unwrap();
+                assert_eq!(svc.inner.lock().unwrap().cfg["connection"], "both");
+            }
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     #[test]
     fn desktop_receives_automatic_events_over_local_ipc() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());

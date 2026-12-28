@@ -79,6 +79,50 @@ impl Inner {
     }
 }
 
+// Before 0.2.16 the parser discarded gRPC authority. Match the old
+// representation once on upgrade, without reusing IDs across distinct exits.
+fn migrate_grpc_choices(old: &V, fresh: &mut V, selected: &mut V) {
+    if old["grpcAuthorityParsed"] == true || fresh["grpcAuthorityParsed"] != true {
+        return;
+    }
+    let Some(servers) = fresh["servers"].as_array_mut() else {
+        return;
+    };
+    let mut aliases: HashMap<V, Vec<usize>> = HashMap::new();
+    for (index, server) in servers.iter().enumerate() {
+        let out = &server["outbound"];
+        if out["transport"]["type"] == "grpc" {
+            let mut key = out.clone();
+            if let Some(transport) = key["transport"].as_object_mut() {
+                transport.remove("authority");
+            }
+            aliases.entry(key).or_default().push(index);
+        }
+    }
+    for previous in list(&old["servers"]) {
+        let Some(indices) = aliases.get(&previous["outbound"]) else {
+            continue;
+        };
+        let priority = Priority::of(previous);
+        // Keep exclusions on every alias. Do not silently promote or pick
+        // a particular variant when the old record split into several.
+        if priority == Priority::Blocked {
+            for &index in indices {
+                servers[index]["priority"] = json!(priority.key());
+            }
+        }
+        if let [index] = indices.as_slice() {
+            let server = &mut servers[*index];
+            if priority == Priority::Favorite && Priority::of(server) == Priority::Normal {
+                server["priority"] = json!(priority.key());
+            }
+            if previous["id"] == *selected {
+                *selected = server["id"].clone();
+            }
+        }
+    }
+}
+
 impl Service {
     pub(super) fn run_refresh_worker(self: Arc<Self>) {
         loop {
@@ -194,7 +238,9 @@ impl Service {
         }
         let id = text(&old["id"]).to_owned();
         let changed = routing_changed(old, &fresh);
-        cfg["selectedId"] = refreshed_selection(old, &fresh, &cfg["selectedId"]);
+        let mut selected = refreshed_selection(old, &fresh, &cfg["selectedId"]);
+        migrate_grpc_choices(old, &mut fresh, &mut selected);
+        cfg["selectedId"] = selected;
         cfg["groups"][pos] = fresh;
         self.commit(cfg, changed, wanted)?;
         let mut i = self.inner.lock().unwrap();
@@ -380,6 +426,45 @@ mod tests {
         let moved = group(&link.replace("node.example", "other.example"), &old).unwrap();
         assert_ne!(moved["servers"][0]["id"], "blocked-alias");
         assert!(routing_changed(&old, &moved));
+    }
+
+    #[test]
+    fn legacy_grpc_migrates_choices_once_and_keeps_distinct_authorities_separate() {
+        let url = "vless://bf000d23-0752-40b4-affe-68f7707a9661@node.example:443?security=tls&type=grpc&serviceName=api";
+        let mut legacy = group(url, &V::Null).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("grpcAuthorityParsed");
+        legacy["servers"][0]["priority"] = json!("favorite");
+        let mut selected = legacy["servers"][0]["id"].clone();
+        let a = format!("{url}&authority=first.example");
+        let b = format!("{url}&authority=second.example");
+        let mut one = group(&a, &legacy).unwrap();
+        assert_ne!(one["servers"][0]["id"], selected);
+        migrate_grpc_choices(&legacy, &mut one, &mut selected);
+        assert_eq!(one["servers"][0]["priority"], "favorite");
+        assert_eq!(one["servers"][0]["id"], selected);
+        let mut split = group(&format!("{a}\n{b}"), &legacy).unwrap();
+        assert_ne!(split["servers"][0]["id"], split["servers"][1]["id"]);
+        let mut original = legacy["servers"][0]["id"].clone();
+        migrate_grpc_choices(&legacy, &mut split, &mut original);
+        assert!(list(&split["servers"])
+            .iter()
+            .all(|s| Priority::of(s) == Priority::Normal));
+        assert_eq!(original, legacy["servers"][0]["id"]);
+        legacy["servers"][0]["priority"] = json!("blocked");
+        migrate_grpc_choices(&legacy, &mut split, &mut original);
+        assert!(list(&split["servers"])
+            .iter()
+            .all(|s| Priority::of(s) == Priority::Blocked));
+
+        // A server whose authority genuinely changes later is a new exit.
+        let mut current = group(url, &V::Null).unwrap();
+        current["servers"][0]["priority"] = json!("favorite");
+        let mut next = group(&a, &current).unwrap();
+        migrate_grpc_choices(&current, &mut next, &mut original);
+        assert_eq!(next["servers"][0]["priority"], "normal");
     }
 
     #[test]
