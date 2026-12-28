@@ -53,7 +53,7 @@ impl Protection {
 
     pub(super) fn color(self, t: Theme) -> Color32 {
         match self {
-            Self::Active => t.green,
+            Self::Active => t.emphasis,
             Self::Alert => t.danger,
             _ => t.muted,
         }
@@ -84,8 +84,13 @@ impl super::Ui {
             status.description()
         ));
         let p = ui.painter();
-        if response.hovered() {
-            p.rect_filled(r, 8, t.hover);
+        let hover = motion(
+            ui.ctx(),
+            response.id.with("hover"),
+            response.hovered() || response.has_focus(),
+        );
+        if hover > 0. {
+            p.rect_filled(r, 8, t.hover.gamma_multiply(hover));
         }
         icon(
             p,

@@ -3,6 +3,20 @@ use super::*;
 use crate::config::{site_host, sorted_rules, youtube_host, YOUTUBE_DOMAINS};
 use crate::kill::{has_vpn_route, needs_proxy};
 
+fn row_highlight(p: &Painter, b: &Response, chosen: bool, t: Theme) {
+    let hover = motion(
+        p.ctx(),
+        b.id.with("row-highlight"),
+        b.hovered() || b.has_focus(),
+    );
+    if chosen {
+        p.rect_filled(b.rect, 6, t.selected);
+    }
+    if hover > 0. {
+        p.rect_filled(b.rect, 6, t.hover.gamma_multiply(hover));
+    }
+}
+
 pub(super) fn button(
     ui: &mut egui::Ui,
     r: Rect,
@@ -13,19 +27,21 @@ pub(super) fn button(
 ) -> bool {
     let b = click(ui, r);
     let p = ui.painter();
-    let hover = b.hovered();
-    let (fill, fg) = match kind {
-        "primary" => (if hover { t.gray(222, 55) } else { t.accent }, t.contrast),
-        "delete" => (
-            t.danger.linear_multiply(if hover { 0.20 } else { 0.11 }),
-            t.danger,
-        ),
-        "menu" => (if hover { t.hover } else { Color32::TRANSPARENT }, t.text),
-        _ => (if hover { t.gray(58, 218) } else { t.hover }, t.text),
-    };
-    p.rect_filled(r, 7, fill);
-    if kind == "delete" {
-        outline(p, r, 7, t.danger.linear_multiply(0.65));
+    let fg = if kind == "delete" { t.danger } else { t.text };
+    if kind == "menu" {
+        row_highlight(p, &b, false, t);
+    } else {
+        let hover = motion(ui.ctx(), b.id.with("hover"), b.hovered() || b.has_focus());
+        let strength = if kind == "primary" {
+            0.65 + 0.35 * hover
+        } else {
+            0.5 * hover
+        };
+        glass(p, r, 9, strength);
+        if kind == "delete" {
+            p.rect_filled(r, 9, t.danger.gamma_multiply(0.08 + 0.07 * hover));
+            outline(p, r, 9, t.danger.gamma_multiply(0.5));
+        }
     }
     let size = if r.width() < 130. { 12.5 } else { 14. };
     let text_w = p
@@ -76,14 +92,18 @@ fn server_priority_menu(ui: &mut egui::Ui, server: &V, t: Theme) -> Option<&'sta
         let b = click(ui, r);
         let p = ui.painter();
         let chosen = priority_rank(server) == i;
-        p.rect_filled(r, 7, if b.hovered() { t.hover } else { t.row });
-        outline(p, r, 7, if chosen { t.green } else { t.line });
+        let hover = motion(ui.ctx(), b.id.with("hover"), b.hovered() || b.has_focus());
+        glass(p, r, 9, if chosen { 0.95 } else { 0.5 * hover });
         icon(
             p,
             glyph,
             r.left_center() + vec2(23., 0.),
             20.,
-            if kind == "favorite" { t.green } else { t.text },
+            if kind == "favorite" {
+                t.emphasis
+            } else {
+                t.text
+            },
         );
         left(p, r.left_center() + vec2(45., -9.), title, 14., t.text);
         left(p, r.left_center() + vec2(45., 10.), detail, 12., t.muted);
@@ -91,10 +111,10 @@ fn server_priority_menu(ui: &mut egui::Ui, server: &V, t: Theme) -> Option<&'sta
         p.circle_stroke(
             c,
             7.,
-            Stroke::new(1.4, if chosen { t.green } else { t.muted }),
+            Stroke::new(1.4, if chosen { t.emphasis } else { t.muted }),
         );
         if chosen {
-            p.circle_filled(c, 3.5, t.green);
+            p.circle_filled(c, 3.5, t.emphasis);
         }
         if b.clicked() {
             choice = Some(kind);
@@ -107,9 +127,13 @@ fn picker(ui: &mut egui::Ui, r: Rect, title: &str, global: bool, t: Theme) -> (R
     let b = click(ui, r);
     let key = b.id.with("route");
     let p = ui.painter();
-    let radius = if global { 8 } else { 5 };
-    p.rect_filled(r, radius, if global { t.gray(29, 252) } else { t.selected });
-    outline(p, r, radius, if b.hovered() { t.muted } else { t.edge });
+    let active = ui.memory(|mem| mem.is_popup_open(key));
+    let hover = motion(
+        ui.ctx(),
+        b.id.with("hover"),
+        b.hovered() || b.has_focus() || active,
+    );
+    glass(p, r, if global { 9 } else { 8 }, 0.6 * hover);
     icon(p, "down", r.right_center() - vec2(17., 0.), 15., t.muted);
     if global {
         icon(p, "route", r.left_center() + vec2(19., 0.), 16., t.muted);
@@ -143,8 +167,8 @@ fn check_row(
         click(ui, r)
     };
     let p = ui.painter();
-    if b.hovered() && disabled.is_none() {
-        p.rect_filled(r, 6, t.selected);
+    if disabled.is_none() {
+        row_highlight(p, &b, false, t);
     }
     let c = r.right_center() - vec2(19., 0.);
     let check = Rect::from_center_size(c, Vec2::splat(16.));
@@ -255,17 +279,7 @@ pub(super) fn connection_menu(ui: &mut egui::Ui, r: Rect, state: &V, t: Theme) -
                 let active = stack == id;
                 let option = click(ui, row);
                 let p = ui.painter();
-                if option.hovered() || active {
-                    p.rect_filled(
-                        row,
-                        5,
-                        if option.hovered() {
-                            t.selected
-                        } else {
-                            t.hover
-                        },
-                    );
-                }
+                row_highlight(p, &option, active, t);
                 left(p, row.left_center() + vec2(10., 0.), name, 13., t.text);
                 let c = row.right_center() - vec2(19., 0.);
                 p.circle_stroke(
@@ -335,17 +349,7 @@ pub(super) fn choose(
         for &(k, title) in values {
             let row = band(ui, 30.);
             let option = click(ui, row);
-            if option.hovered() || value == k {
-                ui.painter().rect_filled(
-                    row,
-                    4,
-                    if option.hovered() {
-                        t.hover
-                    } else {
-                        t.selected
-                    },
-                );
-            }
+            row_highlight(ui.painter(), &option, value == k, t);
             left(
                 ui.painter(),
                 row.left_center() + vec2(7., 0.),
@@ -378,28 +382,10 @@ fn toggle(ui: &mut egui::Ui, name: &str, on: bool, t: Theme) -> bool {
     );
     let switch = Rect::from_center_size(r.right_center() - vec2(33., 0.), vec2(38., 22.));
     let b = click(ui, switch.expand(6.));
-    draw_switch(ui.painter(), switch, on, b.hovered(), t.accent, t);
+    draw_switch(ui.painter(), b.id, switch, on, b.hovered(), t.accent, t);
     b.clicked()
 }
 
-fn draw_switch(p: &Painter, switch: Rect, on: bool, hover: bool, accent: Color32, t: Theme) {
-    p.rect_filled(
-        switch,
-        11,
-        if on {
-            accent
-        } else if hover {
-            t.edge
-        } else {
-            t.selected
-        },
-    );
-    p.circle_filled(
-        switch.center() + vec2(if on { 8. } else { -8. }, 0.),
-        8.,
-        if on { t.contrast } else { t.muted },
-    );
-}
 fn subhead(ui: &mut egui::Ui, text: &str, t: Theme) {
     ui.add_space(9.);
     let r = band(ui, 25.);
@@ -443,7 +429,7 @@ fn entry(
         .frame(false)
         .desired_width(f32::INFINITY)
         .hint_text(hint);
-    ui.painter().rect_filled(r, 7, t.row);
+    glass(ui.painter(), r, 9, 0.);
     let resp = if multiline {
         ScrollArea::vertical()
             .id_salt("input")
@@ -457,12 +443,10 @@ fn entry(
     if focus {
         resp.request_focus();
     }
-    outline(
-        ui.painter(),
-        r,
-        7,
-        if resp.has_focus() { t.text } else { t.edge },
-    );
+    let focus = motion(ui.ctx(), resp.id.with("focus"), resp.has_focus());
+    if focus > 0. {
+        outline(ui.painter(), r, 9, t.text.gamma_multiply(0.65 * focus));
+    }
     resp.changed()
 }
 fn pair(ui: &mut egui::Ui, primary: &str, kind: &str, t: Theme) -> (bool, bool) {
@@ -509,8 +493,8 @@ impl Ui {
             ui.interact(row, ui.id().with("protection-disabled"), Sense::hover())
         };
         let p = ui.painter();
-        if response.hovered() && enabled {
-            outline(p, row, 8, t.edge);
+        if enabled {
+            row_highlight(p, &response, false, t);
         }
         let color = status.color(t);
         icon(
@@ -551,7 +535,15 @@ impl Ui {
         );
         if status != Protection::Unknown {
             let switch = Rect::from_center_size(row.right_center() - vec2(33., 0.), vec2(38., 22.));
-            draw_switch(p, switch, requested, response.hovered(), color, t);
+            draw_switch(
+                p,
+                response.id,
+                switch,
+                requested,
+                response.hovered(),
+                color,
+                t,
+            );
         }
         if enabled && response.clicked() {
             self.open(if requested { "killOff" } else { "killOn" });
@@ -950,8 +942,8 @@ impl Ui {
         };
         let frame = Frame::NONE
             .fill(t.base)
-            .stroke(Stroke::new(1., t.line))
-            .corner_radius(10)
+            .stroke(Stroke::new(1., t.edge))
+            .corner_radius(14)
             .inner_margin(22);
         let mut close = false;
         let focus = std::mem::take(&mut self.autofocus);
@@ -1052,7 +1044,7 @@ impl Ui {
                             let b=click(u,r).on_hover_text(path);
                             if b.clicked(){choice=Some(path.to_owned());}
                             let p=u.painter();
-                            if b.hovered(){p.rect_filled(r,6,t.hover);}
+                            if u.is_rect_visible(r){row_highlight(p,&b,false,t);}
                             icon(p,"file",r.left_center()+vec2(17.,0.),17.,t.muted);
                             limited(p,bounds(r.left()+33.,r.top()+7.,r.width()-122.,19.),s(&item["name"]),13.,t.text);
                             label(p,r.right_top()+vec2(-7.,16.),Align2::RIGHT_CENTER,&format!("PID {pid}"),11.,t.muted);

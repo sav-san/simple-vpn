@@ -192,19 +192,28 @@ impl Preview {
             canvas
                 .save(dir.join(format!("SimpleVPN-Rust{name}.png")))
                 .unwrap();
-            if name == "-PriorityMenu" {
-                // A compact modal dims the rest of the window. Verify each
-                // option is actually drawn rather than counting the backdrop.
-                for label in [
+            // In compact dialogs the glass buttons no longer cover the canvas
+            // with bright fills. Verify the actual text of each relevant action.
+            let labels: &[&str] = match name {
+                "-Auto" => &["Полная автоматизация", "Отмена", "Включить"],
+                "-PriorityMenu" => &[
                     "Приоритет сервера",
                     "Избранный",
                     "Обычный",
                     "Заблокированный",
-                ] {
+                ],
+                "-Group" => &["Обновить подписку", "Удалить группу"],
+                "-Processes" => &["Запущенные приложения", "Mail.exe", "Music.exe"],
+                _ => &[],
+            };
+            if !labels.is_empty() {
+                for &label in labels {
                     let center = self.center(label);
                     let top = center.y as u32 - 9;
+                    let half = if label.chars().count() < 10 { 40 } else { 85 };
+                    let x = center.x as u32;
                     let lit = (top..top + 18)
-                        .flat_map(|y| (310..700).map(move |x| (x, y)))
+                        .flat_map(|y| (x - half..x + half).map(move |x| (x, y)))
                         .filter(|&(x, y)| canvas.get_pixel(x, y)[0] > 180)
                         .count();
                     assert!(lit > 60, "missing menu label {label}");
@@ -1212,4 +1221,60 @@ fn direct_only_split_routes_do_not_claim_an_active_vpn_session() {
     check(&mut app, &state, true);
     state["mode"] = json!("vpn");
     check(&mut app, &state, false);
+}
+
+#[test]
+#[ignore = "software rasterization of the wide and compact glass layouts"]
+fn glass_preview() {
+    let mut state = fixture(crate::now());
+    state["groups"][0]["servers"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(8);
+    for (i, status) in [(0, "favorite"), (1, "favorite"), (7, "blocked")] {
+        state["groups"][0]["servers"][i]["priority"] = json!(status);
+    }
+    let mut app = Preview {
+        size: Some((1120, 662)),
+        ..Default::default()
+    };
+    app.frame(&state, &Value::Null, vec![], None);
+    app.frame(&state, &Value::Null, vec![], Some("-Glass"));
+    app.size = Some((880, 570));
+    for _ in 0..3 {
+        app.frame(&state, &Value::Null, vec![], None);
+    }
+    app.frame(&state, &Value::Null, vec![], Some("-Compact"));
+}
+
+#[test]
+fn glass_sidebar_can_dock_collapse_and_reopen_while_resizing() {
+    let state = fixture(crate::now());
+    let mut app = Preview {
+        size: Some((1120, 662)),
+        ..Default::default()
+    };
+    app.frame(&state, &Value::Null, vec![], None);
+    let labeled = |app: &Preview| app.labels.iter().any(|(s, _)| s == "Меню");
+    assert!(labeled(&app));
+    app.click_label(&state, "Меню");
+    assert!(!labeled(&app));
+    app.click(&state, &Value::Null, pos2(32., 54.));
+    assert!(labeled(&app));
+    app.click_label(&state, "Маршрутизация");
+    app.center("Маршрутизация приложений и сайтов");
+    assert!(labeled(&app));
+    app.size = Some((880, 570));
+    for _ in 0..3 {
+        app.frame(&state, &Value::Null, vec![], None);
+    }
+    assert!(!labeled(&app));
+    app.click(&state, &Value::Null, pos2(32., 54.));
+    assert!(labeled(&app));
+    app.click_label(&state, "Серверы");
+    assert!(!labeled(&app));
+    app.center("Europe Network");
+    assert!(app.actions.is_empty());
+    app.click_label(&state, "Подключено");
+    assert_eq!(app.actions, vec!["stop"]);
 }

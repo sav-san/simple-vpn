@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 mod charts;
 mod dial;
 mod forms;
+mod glass;
+use glass::{draw_switch, glass, motion};
 mod icons;
 mod protection;
 mod rules;
@@ -163,13 +165,13 @@ fn segments(ui: &mut egui::Ui, r: Rect, items: &[&str], selected: usize, t: Them
         if resp.clicked() {
             next = i;
         }
-        if selected == i || resp.hovered() {
-            p.rect_filled(
-                b.shrink(1.),
-                4,
-                if selected == i { t.selected } else { t.hover },
-            );
-        }
+        let chosen = motion(p.ctx(), resp.id.with("choice"), selected == i);
+        let hover = motion(p.ctx(), resp.id.with("hover"), resp.hovered());
+        p.rect_filled(
+            b.shrink(1.),
+            5,
+            t.selected.gamma_multiply(chosen.max(hover * 0.48)),
+        );
         label(
             &p,
             b.center(),
@@ -192,11 +194,14 @@ fn draw_group(
 ) {
     let header = hit.rect;
     let p = ui.painter();
-    p.rect_filled(panel, 8, t.row);
-    if hit.hovered() || hit.has_focus() {
-        p.rect_filled(header, 8, t.hover);
-    }
-    outline(p, panel, 8, if hit.has_focus() { t.edge } else { t.line });
+    let hover = motion(
+        p.ctx(),
+        hit.id.with("hover"),
+        hit.hovered() || hit.has_focus(),
+    );
+    p.rect_filled(panel, 10, t.row);
+    p.rect_filled(header, 10, t.hover.gamma_multiply(hover));
+    outline(p, panel, 10, if hit.has_focus() { t.edge } else { t.line });
     let col = if open || hit.hovered() {
         t.text
     } else {
@@ -226,20 +231,31 @@ fn draw_group(
         12.,
         t.muted,
     );
-    icon(
-        p,
-        if open { "down" } else { "next" },
-        header.right_center() - vec2(24., 0.),
-        18.,
-        col,
-    );
+    chevron(p, hit.id, header.right_center() - vec2(24., 0.), open, col);
+}
+
+fn chevron(p: &Painter, id: Id, at: Pos2, open: bool, color: Color32) {
+    let v = motion(p.ctx(), id.with("chevron"), open);
+    let direction = Vec2::angled(std::f32::consts::FRAC_PI_2 * v) * 3.8;
+    let tail = at - direction * 0.5;
+    p.add(Shape::line(
+        vec![
+            tail - direction.rot90(),
+            at + direction * 0.5,
+            tail + direction.rot90(),
+        ],
+        Stroke::new(1.35, color),
+    ));
 }
 fn glyph_button(ui: &mut egui::Ui, r: Rect, glyph: &str, hint: &str, t: Theme) -> bool {
     let resp = click(ui, r).on_hover_text(hint);
     let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(r, 5, t.selected);
-    }
+    let hot = motion(
+        p.ctx(),
+        resp.id.with("hover"),
+        resp.hovered() || resp.has_focus(),
+    );
+    p.rect_filled(r, 7, t.selected.gamma_multiply(hot));
     icon(
         p,
         glyph,
@@ -253,6 +269,7 @@ fn glyph_button(ui: &mut egui::Ui, r: Rect, glyph: &str, hint: &str, t: Theme) -
 struct Theme {
     light: bool,
     base: Color32,
+    backdrop: Color32,
     bar: Color32,
     row: Color32,
     hover: Color32,
@@ -264,34 +281,47 @@ struct Theme {
     accent: Color32,
     contrast: Color32,
     danger: Color32,
-    green: Color32,
+    emphasis: Color32,
 }
 impl Theme {
     fn new(light: bool) -> Self {
         let g = |d, l| Color32::from_gray(if light { l } else { d });
+        let ink = |alpha| {
+            if light {
+                Color32::from_black_alpha(alpha)
+            } else {
+                Color32::WHITE.gamma_multiply_u8(alpha)
+            }
+        };
         Self {
             light,
-            base: g(16, 250),
-            bar: g(11, 244),
-            row: g(23, 255),
-            hover: g(35, 241),
-            selected: g(48, 226),
-            line: g(41, 221),
-            edge: g(65, 189),
-            text: g(246, 18),
-            muted: g(170, 97),
-            accent: g(242, 25),
+            // Dialogs and transient overlays stay opaque even over busy windows.
+            base: g(27, 249),
+            backdrop: if light {
+                Color32::from_gray(249).gamma_multiply_u8(229)
+            } else {
+                Color32::from_rgb(12, 12, 13).gamma_multiply_u8(202)
+            },
+            bar: if light {
+                ink(5)
+            } else {
+                Color32::from_black_alpha(30)
+            },
+            row: ink(6),
+            hover: ink(14),
+            selected: ink(32),
+            line: ink(24),
+            edge: ink(49),
+            text: g(245, 23),
+            muted: g(193, 72),
+            accent: g(244, 26),
             contrast: g(18, 255),
             danger: if light {
                 Color32::from_rgb(181, 41, 70)
             } else {
                 Color32::from_rgb(255, 152, 152)
             },
-            green: if light {
-                Color32::from_rgb(0, 113, 73)
-            } else {
-                Color32::from_rgb(137, 225, 181)
-            },
+            emphasis: g(250, 18),
         }
     }
     fn gray(&self, d: u8, l: u8) -> Color32 {
@@ -320,6 +350,9 @@ pub struct Ui {
     logo: Option<egui::TextureHandle>,
     page: &'static str,
     expanded: bool,
+    compact_sidebar: bool,
+    last_page: &'static str,
+    page_changed: f64,
     light: bool,
     initialized: bool,
     sorted: bool,
@@ -448,11 +481,15 @@ impl Ui {
         }
     }
 
-    pub fn render(&mut self, ctx: &Context, state: &V, analytics: &V, send: &mut SendAction<'_>) {
+    pub fn flush_edits(&mut self, send: &mut SendAction<'_>) {
         // Acknowledgements arrive between frames, including while another
         // page is open or the window has been hidden in the tray.
         self.edits.flush(send);
         self.pending |= self.edits.latest().is_some();
+    }
+
+    pub fn render(&mut self, ctx: &Context, state: &V, analytics: &V, send: &mut SendAction<'_>) {
+        self.flush_edits(send);
         // A protocol link is only a draft. Wait for the previous form,
         // including a possible import summary, and never submit it here.
         if self.dialog.is_empty() && !self.pending {
@@ -467,7 +504,11 @@ impl Ui {
                 include_bytes!("../app.ico"),
                 image::ImageFormat::Ico,
             ) {
-                let icon = ico.thumbnail(32, 32).to_rgba8();
+                let mut icon = ico.thumbnail(32, 32).to_rgba8();
+                // Only the in-window mark is monochrome. The system icon stays unchanged.
+                for pixel in icon.pixels_mut() {
+                    pixel.0[..3].fill(255);
+                }
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [icon.width() as usize, icon.height() as usize],
                     icon.as_raw(),
@@ -500,7 +541,7 @@ impl Ui {
         let waiting = !state["groups"].is_array()
             || (list(&state["groups"]).is_empty() && !s(&state["disconnected"]).is_empty());
         CentralPanel::default()
-            .frame(Frame::NONE.fill(t.base))
+            .frame(Frame::NONE.fill(t.backdrop))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.visuals_mut().override_text_color = Some(t.text);
@@ -515,7 +556,19 @@ impl Ui {
                 let area = ui.max_rect();
                 let w = area.width();
                 let h = area.height();
-                let divider = (w * 0.534).round();
+                let wide = w >= 1080.;
+                if wide {
+                    self.expanded = false;
+                }
+                let docked = motion(
+                    ctx,
+                    Id::new("sidebar-docked"),
+                    wide && !self.compact_sidebar,
+                );
+                // Keep controls usable when shrinking the window during an animation.
+                let extra = (118. * docked).min((w - 962.).max(0.)).round();
+                let rail = 65. + extra;
+                let divider = ((w - extra) * 0.534).round() + extra;
                 self.header(ui, t, w, h, send);
                 if waiting {
                     self.loading(
@@ -534,11 +587,28 @@ impl Ui {
                     h - 30.,
                 )));
                 self.right(&mut right, state, t, send);
-                let r = bounds(87., 46., divider - 113., h - 62.);
+                let r = bounds(rail + 22., 46., divider - rail - 48., h - 62.);
                 let mut main = ui.new_child(UiBuilder::new().max_rect(r).id_salt(self.page));
                 main.set_clip_rect(r.expand(1.));
-                if self.expanded {
+                let drawer = motion(ui.ctx(), Id::new("nav-drawer"), self.expanded);
+                if self.expanded || (!wide && drawer > 0.) {
                     main.disable();
+                }
+                // Fade in the new page without moving click targets.
+                let time = ctx.input(|i| i.time);
+                if self.last_page != self.page {
+                    self.page_changed = if self.last_page.is_empty() {
+                        f64::NEG_INFINITY
+                    } else {
+                        time
+                    };
+                    self.last_page = self.page;
+                }
+                let duration = ctx.style().animation_time.min(0.16);
+                let elapsed = (time - self.page_changed) as f32;
+                if elapsed < duration && duration > 0. {
+                    main.set_opacity(1. - 0.55 * (1. - elapsed / duration).powi(2));
+                    ctx.request_repaint();
                 }
                 let title = NAV
                     .iter()
@@ -579,7 +649,7 @@ impl Ui {
                         }
                     });
                 }
-                self.navigation(ui, h, t);
+                self.navigation(ui, h, wide, rail, drawer, t);
                 if let Some((when, msg)) = &self.toast {
                     if when.elapsed().as_millis() >= 9000 {
                         self.toast = None;
@@ -594,7 +664,7 @@ impl Ui {
                             pos2(w * 0.5, h - 33. - g.size().y * 0.5),
                             g.size() + vec2(36., 24.),
                         );
-                        ui.painter().rect_filled(r, 8, t.selected);
+                        ui.painter().rect_filled(r, 8, t.base);
                         outline(ui.painter(), r, 8, t.edge);
                         ui.painter().galley(r.min + vec2(18., 12.), g, t.text);
                         ctx.request_repaint_after(Duration::from_millis(500));
@@ -658,19 +728,19 @@ impl Ui {
 
     fn header(&self, ui: &mut egui::Ui, t: Theme, w: f32, h: f32, send: &mut SendAction<'_>) {
         let p = ui.painter().clone();
-        p.rect_filled(bounds(0., 0., w, 30.), 0, t.gray(13, 238));
+        p.rect_filled(bounds(0., 0., w, 30.), 0, t.bar);
         p.hline(0.0..=w, 29.5, Stroke::new(1., t.line));
         if let Some(logo) = &self.logo {
             p.image(
                 logo.id(),
-                bounds(5., 7., 16., 16.),
+                bounds(14., 7., 16., 16.),
                 bounds(0., 0., 1., 1.),
-                Color32::WHITE,
+                t.text,
             );
         }
         left(
             &p,
-            pos2(27., 15.),
+            pos2(38., 15.),
             concat!("SimpleVPN ", env!("CARGO_PKG_VERSION")),
             12.,
             t.muted,
@@ -765,40 +835,70 @@ impl Ui {
             }
         }
     }
-    fn navigation(&mut self, ui: &mut egui::Ui, h: f32, t: Theme) {
-        let w = if self.expanded { 208. } else { 65. };
+    fn navigation(
+        &mut self,
+        ui: &mut egui::Ui,
+        h: f32,
+        wide: bool,
+        rail: f32,
+        drawer: f32,
+        t: Theme,
+    ) {
+        let w = if wide {
+            rail
+        } else {
+            rail.max(65. + 126. * drawer)
+        };
         if self.expanded
             && ui.input(|i| {
-                i.pointer.any_pressed() && i.pointer.latest_pos().is_some_and(|p| p.x > w)
+                i.key_pressed(Key::Escape)
+                    || (i.pointer.any_pressed() && i.pointer.latest_pos().is_some_and(|p| p.x > w))
             })
         {
             self.expanded = false
         }
         let p = ui.painter().clone();
-        p.rect_filled(bounds(0., 30., w, h - 30.), 0, t.bar);
+        let sidebar = bounds(0., 30., w, h - 30.);
+        if drawer > 0. {
+            p.rect_filled(sidebar, 0, t.base);
+        }
+        p.rect_filled(sidebar, 0, t.bar);
         p.vline(w - 0.5, 30.0..=h, Stroke::new(1., t.line));
+        p.hline(14.0..=w - 14., h - 54., Stroke::new(1., t.line));
+        let show_labels = wide && !self.compact_sidebar || self.expanded;
+        // Move only the highlight. Navigation buttons remain fixed hit targets.
+        if let Some(index) = NAV.iter().position(|&(page, _)| page == self.page) {
+            let target = 35. + index as f32 * 45.;
+            let duration = ui.ctx().style().animation_time;
+            let y = if duration > 0. {
+                ui.ctx().animate_value_with_time(
+                    ui.id().with("nav-highlight"),
+                    target,
+                    duration.min(0.16),
+                )
+            } else {
+                target
+            };
+            glass(&p, bounds(9., y, w - 18., 38.), 12, 0.82);
+        }
         for (i, (key, text)) in NAV.iter().copied().enumerate() {
             let r = bounds(
-                8.,
+                9.,
                 if key == "about" {
                     h - 46.
                 } else {
-                    34. + i as f32 * 45.
+                    35. + i as f32 * 45.
                 },
-                w - 17.,
-                40.,
+                w - 18.,
+                38.,
             );
             let mut b = click(ui, r);
-            if !self.expanded {
+            if !show_labels {
                 b = b.on_hover_text(text);
             }
             let active = self.page == key;
-            if active || b.hovered() {
-                p.rect_filled(r, 5, t.gray(38, 221));
-            }
-            if active {
-                p.rect_filled(bounds(8., r.center().y - 8., 3., 16.), 2, t.accent);
-            }
+            let hot = motion(p.ctx(), b.id.with("hot"), b.hovered() || b.has_focus());
+            p.rect_filled(r, 12, t.hover.gamma_multiply(hot));
             let color = if active || b.hovered() {
                 t.text
             } else {
@@ -806,21 +906,33 @@ impl Ui {
             };
             icon(
                 &p,
-                if key == "expand" && self.expanded {
+                if key == "expand" && show_labels {
                     "collapse"
                 } else {
                     key
                 },
                 pos2(32., r.center().y),
-                if i == 7 { 18. } else { 21. },
+                if i == 6 { 18. } else { 20. },
                 color,
             );
-            if self.expanded {
-                left(&p, pos2(58., r.center().y), text, 14., color);
+            if w > 65. {
+                let mut labels = p.with_clip_rect(r.shrink(3.));
+                labels.set_opacity(((w - 65.) / 100.).min(1.));
+                left(
+                    &labels,
+                    pos2(53., r.center().y),
+                    text,
+                    14.,
+                    if active { t.text } else { t.gray(219, 50) },
+                );
             }
             if b.clicked() {
                 if key == "expand" {
-                    self.expanded = !self.expanded;
+                    if wide {
+                        self.compact_sidebar = !self.compact_sidebar;
+                    } else {
+                        self.expanded = !self.expanded;
+                    }
                 } else {
                     self.expanded = false;
                     if key == "add" {
@@ -835,7 +947,7 @@ impl Ui {
     fn servers(&mut self, ui: &mut egui::Ui, state: &V, t: Theme, send: &mut SendAction<'_>) {
         let tools = band(ui, 40.);
         let search = Rect::from_min_max(tools.min, tools.max - vec2(33., 0.));
-        ui.painter().rect_filled(search, 7, t.row);
+        glass(ui.painter(), search, 10, 0.);
         let edit = ui.put(
             Rect::from_min_max(search.min + vec2(12., 9.), search.max - vec2(37., 9.)),
             TextEdit::singleline(&mut self.query)
@@ -847,8 +959,9 @@ impl Ui {
         outline(
             ui.painter(),
             search,
-            7,
-            if edit.has_focus() { t.muted } else { t.edge },
+            10,
+            t.muted
+                .gamma_multiply(0.65 * motion(ui.ctx(), edit.id.with("focus"), edit.has_focus())),
         );
         icon(
             ui.painter(),
@@ -945,35 +1058,54 @@ impl Ui {
                     found = true;
                     let closed = q.is_empty() && self.folded.contains(id);
                     let header = band(ui, 52.);
-                    if self.reveal_group.as_deref() == Some(id) {
+                    let reveal = self.reveal_group.as_deref() == Some(id);
+                    if reveal {
                         ui.scroll_to_rect(header, Some(Align::TOP));
                         self.reveal_group = None;
                     }
                     let remote = g["remote"] == true;
                     let p = ui.painter().clone();
-                    p.rect_filled(
-                        header,
-                        CornerRadius {
-                            nw: 10,
-                            ne: 10,
-                            sw: 0,
-                            se: 0,
-                        },
-                        t.hover,
-                    );
+                    let group_id = ui.make_persistent_id(("subscription", id));
+                    let animation = group_id.with("reveal");
+                    let open = if reveal {
+                        // Returning to a saved group must show it immediately and
+                        // reset the old folded state in the animation cache.
+                        ui.ctx().animate_bool_with_time(animation, true, 0.)
+                    } else {
+                        motion(ui.ctx(), animation, !closed)
+                    };
+                    let u = &g["usage"];
+                    let quota = u["total"].as_f64().filter(|n| *n > 0.);
+                    let height =
+                        (48. * servers.len() as f32 + if quota.is_some() { 31. } else { 0. } + 4.)
+                            * open;
+                    let group = Rect::from_min_max(header.min, header.max + vec2(0., height));
+                    p.rect_filled(group, 12, t.row);
+                    outline(&p, group, 12, t.line);
                     let fold = Rect::from_min_max(
                         header.min,
                         header.max - vec2(if remote { 70. } else { 40. }, 0.),
                     );
-                    let b = click(ui, fold);
-                    if b.clicked() && !self.folded.remove(id) {
-                        self.folded.insert(id.to_owned());
+                    let b = ui
+                        .interact(fold, group_id, Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if b.clicked() {
+                        if !self.folded.remove(id) {
+                            self.folded.insert(id.to_owned());
+                        }
+                        ui.ctx().request_repaint();
                     }
-                    icon(
+                    let hover = motion(ui.ctx(), b.id.with("hover"), b.hovered());
+                    p.rect_filled(
+                        header.shrink(1.),
+                        11,
+                        t.hover.gamma_multiply(0.35 + hover * 0.6),
+                    );
+                    chevron(
                         &p,
-                        if closed { "next" } else { "down" },
-                        header.left_center() + vec2(16., 0.),
-                        16.,
+                        b.id,
+                        header.left_center() + vec2(17., 0.),
+                        !closed,
                         t.text,
                     );
                     let title = Rect::from_min_max(
@@ -1016,15 +1148,28 @@ impl Ui {
                         self.target = id.to_string();
                         self.open("group");
                     }
-                    if closed {
+                    if height <= 0. {
                         continue;
                     }
-                    let u = &g["usage"];
-                    if let Some(total) = u["total"].as_f64().filter(|n| *n > 0.) {
+                    // Clip both rendering and hit testing to the animated viewport.
+                    let visible = band(ui, height);
+                    let mut contents =
+                        ui.new_child(UiBuilder::new().id_salt(group_id).max_rect(visible));
+                    contents.shrink_clip_rect(visible);
+                    if closed {
+                        contents.disable();
+                    }
+                    let ui = &mut contents;
+                    let p = ui.painter().clone();
+                    if let Some(total) = quota {
                         let used = u["upload"].as_f64().unwrap_or_default()
                             + u["download"].as_f64().unwrap_or_default();
                         let row = band(ui, 31.);
-                        p.rect_filled(row, 0, t.gray(32, 237));
+                        p.hline(
+                            row.left() + 12. ..=row.right() - 12.,
+                            row.bottom() - 0.5,
+                            Stroke::new(1., t.line),
+                        );
                         icon(&p, "about", row.left_center() + vec2(20., 0.), 16., t.text);
                         let end = ms(&u["expire"]);
                         let meter = Rect::from_min_max(
@@ -1035,11 +1180,11 @@ impl Ui {
                         if fill > 0. {
                             p.rect_filled(
                                 Rect::from_min_size(meter.min, vec2(fill, meter.height())),
-                                4,
-                                t.gray(85, 197),
+                                7,
+                                t.selected,
                             );
                         }
-                        outline(&p, meter, 5, t.edge);
+                        outline(&p, meter, 8, t.edge);
                         let gb = |n: f64| {
                             format!("{:.1}", n / 1073741824.)
                                 .trim_end_matches(".0")
@@ -1064,7 +1209,7 @@ impl Ui {
                             );
                         }
                     }
-                    for (i, v) in servers.iter().enumerate() {
+                    for v in servers {
                         let r = band(ui, 48.);
                         if !ui.is_rect_visible(r) {
                             continue;
@@ -1085,23 +1230,16 @@ impl Ui {
                                 Sense::click(),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand);
-                        p.rect_filled(
-                            r,
-                            0,
-                            if chosen {
-                                t.selected
-                            } else if b.hovered() {
-                                t.hover
-                            } else if i % 2 == 1 {
-                                t.gray(26, 252)
-                            } else {
-                                t.row
-                            },
-                        );
-                        p.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1., t.line));
-                        if chosen {
-                            p.rect_filled(bounds(r.left() + 1., r.top(), 3., 47.), 2, t.accent);
+                        let current = motion(ui.ctx(), b.id.with("chosen"), chosen);
+                        let hover =
+                            motion(ui.ctx(), b.id.with("hover"), b.hovered() || edit.hovered());
+                        let item = r.shrink2(vec2(5., 2.));
+                        if current > 0. {
+                            let mut pane = p.clone();
+                            pane.set_opacity(current * p.opacity());
+                            glass(&pane, item, 10, 0.87 + hover * 0.13);
                         }
+                        p.rect_filled(item, 10, t.hover.gamma_multiply(hover * (1. - current)));
                         let name = s(&v["name"]);
                         flag(&p, name, r.left_center() + vec2(23., 0.), 20., t);
                         let title = Rect::from_min_max(
@@ -1124,7 +1262,7 @@ impl Ui {
                                 && s(&state["disconnected"]).is_empty()
                                 && s(&state["proxyError"]).is_empty()
                             {
-                                t.green
+                                t.emphasis
                             } else {
                                 t.muted
                             };
@@ -1141,11 +1279,12 @@ impl Ui {
                                 color,
                             );
                         }
-                        if edit.hovered() {
+                        let action_hover = motion(ui.ctx(), edit.id.with("hover"), edit.hovered());
+                        if action_hover > 0. {
                             p.rect_filled(
                                 Rect::from_center_size(action.center(), Vec2::splat(31.)),
-                                7,
-                                t.edge,
+                                8,
+                                t.selected.gamma_multiply(action_hover),
                             );
                         }
                         icon(
@@ -1154,7 +1293,7 @@ impl Ui {
                             action.center(),
                             if kind == "normal" { 16. } else { 19. },
                             if kind == "favorite" {
-                                t.green
+                                t.emphasis
                             } else if edit.hovered() {
                                 t.text
                             } else {

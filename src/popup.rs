@@ -289,7 +289,7 @@ unsafe fn paint(hwnd: HWND, dc: HDC, notice: &Notice) {
             if symbol.starts_with('⚠') {
                 0x6cbcee
             } else {
-                0xb5e189
+                0xe5e5e5
             },
             w!("Segoe UI Emoji"),
         );

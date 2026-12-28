@@ -99,7 +99,7 @@ impl Ui {
         let marker = if t.light {
             Color32::from_rgb(156, 93, 15)
         } else {
-            Color32::from_rgb(232, 176, 104)
+            Color32::from_rgb(227, 188, 135)
         };
         let p = ui.painter().clone();
         for speed in [false, true] {
@@ -164,7 +164,14 @@ impl Ui {
             }
             let mut legend = pos2(heading.x + 3., plot.top() - 21.);
             for i in [0, 1] {
-                let color = if i == 0 { t.gray(227, 51) } else { t.green };
+                // Keep the series distinguishable even with a neutral accent.
+                let color = if i == 0 {
+                    t.text
+                } else if t.light {
+                    Color32::from_rgb(55, 96, 156)
+                } else {
+                    Color32::from_rgb(144, 178, 224)
+                };
                 let mut line = vec![];
                 let mut last = None;
                 let mut counter = None;
@@ -274,8 +281,8 @@ impl Ui {
                         width,
                         g.size().y + 10.,
                     );
-                    p.rect_filled(tooltip, 5, t.selected);
-                    outline(&p, tooltip, 5, t.edge);
+                    p.rect_filled(tooltip, 7, t.base);
+                    outline(&p, tooltip, 7, t.edge);
                     p.galley(tooltip.min + vec2(8., 5.), g, t.text);
                 }
             }
@@ -344,9 +351,13 @@ impl Ui {
         if hit.clicked() {
             self.journal_open = !self.journal_open;
         }
+        let reveal = motion(ui.ctx(), hit.id.with("reveal"), self.journal_open);
         let mut panel = header;
         let mut entries = Vec::new();
-        if self.journal_open {
+        if reveal > 0. {
+            // Measure wrapped log rows before animating the container so text
+            // stays fixed and the section below follows its visible edge.
+            let mut height = if logs.is_empty() { 38. } else { 0. };
             for item in logs {
                 let message = ui.painter().layout(
                     s(&item["text"]).to_owned(),
@@ -354,21 +365,24 @@ impl Ui {
                     t.text,
                     ui.available_width() - 96.,
                 );
-                let row = band(ui, message.size().y + 18.);
-                panel = panel.union(row);
+                let row = bounds(
+                    header.left(),
+                    header.bottom() + height,
+                    header.width(),
+                    message.size().y + 18.,
+                );
+                height += row.height();
                 if ui.is_rect_visible(row) {
                     entries.push((row, ms(&item["time"]), message));
                 }
             }
-            if logs.is_empty() {
-                panel = panel.union(band(ui, 38.));
-            }
-            if hit.clicked() {
+            panel = panel.union(band(ui, height * reveal));
+            if hit.clicked() && self.journal_open {
                 // Even at minimum window height show the newest entries without
                 // scrolling the header off the screen.
-                let mut reveal = panel;
-                reveal.max.y = reveal.bottom().min(reveal.top() + 170.);
-                ui.scroll_to_rect(reveal.expand2(vec2(0., 4.)), None);
+                let mut target = header;
+                target.max.y = (header.bottom() + height).min(header.top() + 170.);
+                ui.scroll_to_rect(target.expand2(vec2(0., 4.)), None);
             }
         }
         draw_group(
@@ -380,8 +394,8 @@ impl Ui {
             self.journal_open,
             t,
         );
-        let p = ui.painter();
-        if self.journal_open && logs.is_empty() {
+        let p = &ui.painter().with_clip_rect(panel);
+        if reveal > 0. && logs.is_empty() {
             left(
                 p,
                 header.left_bottom() + vec2(13., 15.),

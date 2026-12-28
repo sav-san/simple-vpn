@@ -1,3 +1,5 @@
+mod backdrop;
+
 use crate::{channel, config::sorted_rules, startup, ui::Ui, windows};
 use eframe::egui::{self, ViewportCommand as Cmd};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -253,9 +255,26 @@ struct App {
     analytics: Arc<AtomicBool>,
     _tray: tray_icon::TrayIcon,
     quit: bool,
+    translucent: bool,
 }
 impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        if self.translucent {
+            [0.; 4]
+        } else {
+            egui::Color32::from_gray(12).to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if backdrop::changed() {
+            let translucent = backdrop::apply(self.window.hwnd as _, ctx);
+            if self.translucent != translucent {
+                // glow clears the frame before App::update.
+                self.translucent = translucent;
+                ctx.request_repaint();
+            }
+        }
         for (cmd, data, started) in self.rx.try_iter() {
             // A poll can start before a save and deliver its old rule list
             // after the acknowledgement. Never use it as the next edit base.
@@ -291,6 +310,16 @@ impl eframe::App for App {
             self.window.hide()
         }
         let window = &self.window;
+        // An in-flight ping may outlast the visible window. Do not keep
+        // scheduling spinner/timer frames in the tray, but finish pending edits.
+        if unsafe {
+            IsIconic(window.hwnd as _) != 0
+                || (HIDDEN.load(Ordering::Acquire) && IsWindowVisible(window.hwnd as _) == 0)
+        } {
+            self.ui.flush_edits(&mut |cmd, data| window.send(cmd, data));
+            self.analytics.store(false, Ordering::Relaxed);
+            return;
+        }
         self.ui
             .render(ctx, &self.state, &self.stats, &mut |cmd, data| {
                 window.send(cmd, data)
@@ -334,6 +363,39 @@ fn notify_startup() {
             thread::sleep(Duration::from_secs(2));
         }
     });
+}
+
+// This hook runs after winit enables DPI awareness. Use the same primary
+// display egui-winit uses to convert the initial size to physical pixels.
+fn fit_window(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        UI::{
+            HiDpi::GetDpiForSystem,
+            WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA},
+        },
+    };
+    let mut work = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0
+        || unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0) } == 0
+    {
+        return builder;
+    }
+    let scale = 96. / dpi as f32;
+    let available = (work.right - work.left) as f32 * scale - 56.;
+    let width = if available >= 1120. {
+        1120.
+    } else {
+        available.clamp(880., 1013.)
+    };
+    let height = ((work.bottom - work.top) as f32 * scale - 56.).clamp(570., 662.);
+    builder.with_inner_size([width, height])
 }
 
 pub fn run() -> Result<()> {
@@ -400,6 +462,7 @@ pub fn run() -> Result<()> {
             .with_inner_size([1013., 662.])
             .with_min_inner_size([880., 570.])
             .with_decorations(false),
+        window_builder: Some(Box::new(fit_window)),
         persist_window: false,
         ..Default::default()
     };
@@ -438,6 +501,7 @@ pub fn run() -> Result<()> {
             {
                 return Err("Could not start in the notification area".into());
             }
+            let translucent = backdrop::init(window.hwnd as _, &window.ctx);
             let tray = window.tray(tray).map_err(|e| e.to_string())?;
             let second = window.clone();
             channel::serve(&endpoint, move |cmd, data| {
@@ -508,6 +572,7 @@ pub fn run() -> Result<()> {
                 }
             });
             Ok(Box::new(App {
+                translucent,
                 saved_options: None,
                 window,
                 rx,

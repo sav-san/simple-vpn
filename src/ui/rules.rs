@@ -130,16 +130,20 @@ impl Ui {
                 self.notify("Не удалось сохранить состояние списков.");
             }
             let open = self.rule_groups.open.contains(section.kind);
-            let panel = if open {
-                header.union(band(ui, ROW * count as f32 + 54.))
+            let reveal = motion(ui.ctx(), hit.id.with("reveal"), open);
+            let height = ROW * count as f32 + 54.;
+            let panel = if reveal > 0. {
+                header.union(band(ui, height * reveal))
             } else {
                 header
             };
             if hit.clicked() && open {
                 // Reveal the actions if the group fits. For a long list keep
                 // its header and first entries in view instead of jumping to the end.
-                if panel.height() + 8. <= ui.clip_rect().height() {
-                    ui.scroll_to_rect(panel.expand2(vec2(0., 4.)), None);
+                let mut target = header;
+                target.max.y += height;
+                if target.height() + 8. <= ui.clip_rect().height() {
+                    ui.scroll_to_rect(target.expand2(vec2(0., 4.)), None);
                 } else {
                     ui.scroll_to_rect(header, Some(Align::TOP));
                 }
@@ -154,15 +158,18 @@ impl Ui {
                 t,
             );
             ui.add_space(8.);
-            if !open {
+            if reveal <= 0. {
                 continue;
             }
 
+            // Keep rows at their real size. Clip both input and paint to the
+            // unfolding section so adjacent headers stay clickable.
+            let clip = panel.intersect(ui.clip_rect());
             let mut top = header.bottom();
             for rule in entries {
                 let row = bounds(panel.left(), top, panel.width(), ROW);
                 top += ROW;
-                if !ui.is_rect_visible(row) {
+                if !clip.intersects(row) {
                     continue;
                 }
                 let mut child = ui.new_child(
@@ -170,14 +177,25 @@ impl Ui {
                         .id_salt(("rule", section.kind, s(&rule["path"])))
                         .max_rect(row),
                 );
+                child.shrink_clip_rect(clip);
+                if !open {
+                    child.disable();
+                }
                 self.rule_row(&mut child, state, rule, t, send);
             }
             let area = bounds(panel.left() + 12., top + 7., panel.width() - 24., 36.);
+            if !clip.intersects(area) {
+                continue;
+            }
             let mut footer = ui.new_child(
                 UiBuilder::new()
                     .id_salt(("add-rule", section.kind))
                     .max_rect(area),
             );
+            footer.shrink_clip_rect(clip);
+            if !open {
+                footer.disable();
+            }
             let n = section.actions.len() as f32;
             let width = (area.width() + 8.) / n - 8.;
             for (i, &(command, title)) in section.actions.iter().enumerate() {

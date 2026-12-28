@@ -86,44 +86,16 @@ fn ping(state: &V, now: i64) -> (String, String, bool) {
     (title, lines.join(" · "), busy)
 }
 
-fn background(p: &Painter, r: Rect, t: Theme) {
-    p.rect_filled(r, 0, t.gray(10, 244));
-    // Original curved ribbons, represented as strips with varying opacity.
-    let mut mesh = Mesh::default();
-    let bez = |pts: [(f32, f32); 4], u: f32| {
-        let v = 1. - u;
-        let [a, b, c, d] = pts.map(|(x, y)| vec2(x / 472., y / 632.));
-        a * v * v * v + b * 3. * v * v * u + c * 3. * v * u * u + d * u * u * u
-    };
-    for i in 0..=60 {
-        let u = i as f32 / 60.;
-        let a = bez([(0., 402.), (79., 531.), (182., 522.), (248., 632.)], u);
-        let b = bez([(0., 0.), (49., 443.), (384., 304.), (437., 632.)], u);
-        let c = bez([(159., 0.), (277., 308.), (426., 227.), (472., 449.)], u);
-        let d = vec2(0.337 + u * 0.663, 0.);
-        for (pt, opacity) in [
-            (a, 0.),
-            (b, 0.023),
-            (b, 0.045),
-            (c, 0.005),
-            (c, 0.),
-            (d, 0.038),
-        ] {
-            mesh.colored_vertex(
-                r.min + r.size() * pt,
-                t.accent.gamma_multiply(opacity * (1. - 0.65 * u)),
-            );
-        }
-        if i > 0 {
-            for j in [0, 2, 4] {
-                let k = (i - 1) * 6 + j;
-                mesh.add_triangle(k, k + 1, k + 7);
-                mesh.add_triangle(k, k + 7, k + 6);
-            }
-        }
+// Separate stable IDs keep the controls independent when a ping starts or
+// finishes while the user is pressing the neighbouring switch.
+fn control(ui: &egui::Ui, key: &str, rect: Rect, enabled: bool) -> Response {
+    let id = ui.make_persistent_id(key);
+    if enabled {
+        ui.interact(rect, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        ui.interact(rect, id, Sense::hover())
     }
-    p.add(Shape::mesh(mesh));
-    p.vline(r.left() + 0.5, r.y_range(), Stroke::new(1., t.line));
 }
 
 impl Ui {
@@ -136,7 +108,7 @@ impl Ui {
     ) {
         let r = ui.max_rect();
         let p = ui.painter().clone();
-        background(&p, r, t);
+        p.vline(r.left() + 0.5, r.y_range(), Stroke::new(1., t.line));
         let compact = r.height() <= 570.;
         let top = r.top() + if compact { 16. } else { 22. };
         let width = (r.width() - 202.).min(264.);
@@ -181,23 +153,24 @@ impl Ui {
         };
         let time = now();
         let timer = session && ms(&state["started"]) > 0;
-        let size = if compact { 70. } else { 80. };
-        let gap = if compact {
-            24.
-        } else {
-            (r.height() * 0.07).clamp(34., 80.)
-        };
-        let center = pos2(r.center().x, picker.bottom() + gap + size);
+        // Keep the command, selected endpoint and tools together even when
+        // maximized. Leave space below the controls for protection notices.
+        let row_gap = if compact { 140. } else { 160. };
+        let center = r.center() - vec2(0., row_gap * 0.5 + 8.);
+        let width = (r.width() - 42.).min(370.);
+        let button = Rect::from_center_size(center, vec2(238., if compact { 68. } else { 76. }));
         let protection = Protection::read(state);
-        let power = click(ui, Rect::from_center_size(center, Vec2::splat(2. * size)))
-            .on_hover_text(if wanted && protection == Protection::Active {
+        let ready = disconnected.is_empty();
+        let power = control(ui, "power", button, ready).on_hover_text(
+            if wanted && protection == Protection::Active {
                 "Отключить VPN. Соединения с маршрутом «Через VPN» будут заблокированы."
             } else if wanted {
                 "Отключить"
             } else {
                 "Подключить"
-            });
-        if power.clicked() && disconnected.is_empty() {
+            },
+        );
+        if ready && power.clicked() {
             if wanted {
                 send("stop", V::Null)
             } else if all(state).next().is_none() {
@@ -206,98 +179,88 @@ impl Ui {
                 send("connect", V::Null)
             }
         }
-        let color = if online {
-            t.green
-        } else if offline {
-            t.danger
-        } else {
-            t.text
-        };
-        let radius = size
-            - if power.is_pointer_button_down_on() {
-                2.
-            } else {
-                0.
-            };
-        let fill = if power.hovered() { t.hover } else { t.row };
-        let line = if online || offline {
-            color.gamma_multiply(if power.hovered() { 1. } else { 0.70 })
-        } else if power.hovered() {
-            t.muted
-        } else {
-            t.gray(85, 170)
-        };
-        p.circle_filled(center, radius, fill);
-        if online {
-            p.circle_filled(center, radius - 1., t.green.gamma_multiply(0.045));
-        }
-        p.circle_stroke(center, radius - 0.8, Stroke::new(1.6, line));
-        icon(&p, "power", center, radius * 0.70, color);
-        let under = center + vec2(0., size);
-        label(
-            &p,
-            under + vec2(0., if timer { 28. } else { 36. }),
-            Align2::CENTER_CENTER,
-            status,
-            19.,
-            t.text,
+        let lit = motion(ui.ctx(), power.id.with("online"), online);
+        let hover = motion(ui.ctx(), power.id.with("hover"), ready && power.hovered());
+        let press = motion(
+            ui.ctx(),
+            power.id.with("press"),
+            power.is_pointer_button_down_on(),
         );
+        let show_time = motion(ui.ctx(), power.id.with("timer"), timer);
+        let face = button.shrink(1.5 * press);
+        glass(&p, face, 16, 0.18 + 0.47 * lit + 0.35 * hover);
+        // Only the visual treatment interpolates. Always display the current
+        // service state immediately, including failures and disconnection.
+        let color = if offline { t.danger } else { t.text };
+        icon(
+            &p,
+            "power",
+            center - vec2(72., 0.),
+            33. + 2. * lit + 1.5 * hover - 2. * press,
+            color.gamma_multiply(0.75 + 0.25 * lit.max(hover)),
+        );
+        let title = center - vec2(35., 10. * show_time);
+        left(&p, title, status, 18., color);
         if timer {
-            label(
+            left(
                 &p,
-                under + vec2(0., 51.),
-                Align2::CENTER_CENTER,
+                title + vec2(0., 23.),
                 &clock(time - ms(&state["started"])),
-                14.,
-                t.muted,
+                13.,
+                t.muted.gamma_multiply(0.25 + 0.75 * show_time),
             );
         }
 
-        // Both actions share a single row. Only the ping control displays
-        // progress, timing and countdowns. Auto remains independently clickable.
-        let row = Rect::from_center_size(
-            under + vec2(0., if compact { 101. } else { 111. }),
-            vec2((r.width() - 42.).min(370.), 56.),
-        );
-        let auto_rect = Rect::from_min_max(pos2(row.right() - 117., row.top()), row.max);
-        let ping_rect = Rect::from_min_max(row.min, pos2(auto_rect.left() - 10., row.bottom()));
-        let ping_center = ping_rect.center();
-        let (heading, details, busy) = ping(state, time);
-        let enabled = !busy && disconnected.is_empty();
-        let hover = if enabled {
-            let b = click(ui, ping_rect);
-            if b.clicked() {
-                if all(state).next().is_none() {
-                    self.open("add");
-                } else {
-                    send("test", V::Null);
-                }
-            }
-            b.hovered()
-        } else {
-            false
-        };
-        let surface = |hover| {
-            if hover {
-                t.gray(43, 222)
-            } else {
-                t.gray(29, 234)
-            }
-        };
-        p.rect_filled(ping_rect, 11, surface(hover));
-        outline(&p, ping_rect, 11, if hover { t.muted } else { t.edge });
         let measure = |text: &str, size: f32| {
             p.layout_no_wrap(text.into(), FontId::proportional(size), t.text)
                 .size()
                 .x
         };
+        let name = all(state)
+            .find(|v| s(&v["id"]) == selected(state))
+            .map(|v| s(&v["name"]));
+        let target = match name {
+            Some(n) => flagless(n),
+            None if state["auto"] == true && all(state).next().is_some() => {
+                "Автовыбор сервера".into()
+            }
+            None => "Сервер не выбран".into(),
+        };
+        let row = Rect::from_center_size(center + vec2(0., row_gap), vec2(width, 56.));
+        let w = measure(&target, 16.).min(width - 40.);
+        let flagpos = pos2(center.x - 0.5 * w - 5., (button.bottom() + row.top()) * 0.5);
+        flag(&p, name.unwrap_or_default(), flagpos, 26., t);
+        let caption = bounds(flagpos.x + 23., flagpos.y - 12., w + 1., 24.);
+        limited(&p, caption, &target, 16., t.text);
+        if w >= width - 40. {
+            ui.interact(caption, ui.make_persistent_id("target"), Sense::hover())
+                .on_hover_text(&target);
+        }
+
+        // Only the ping control shows progress and countdowns. Auto remains
+        // independently clickable during a ping test.
+        let auto_rect = Rect::from_min_max(pos2(row.right() - 117., row.top()), row.max);
+        let ping_rect = Rect::from_min_max(row.min, pos2(auto_rect.left() - 10., row.bottom()));
+        let ping_center = ping_rect.center();
+        let (heading, details, busy) = ping(state, time);
+        let enabled = !busy && ready;
+        let probe = control(ui, "ping", ping_rect, enabled);
+        if enabled && probe.clicked() {
+            if all(state).next().is_none() {
+                self.open("add");
+            } else {
+                send("test", V::Null);
+            }
+        }
+        let hover = motion(ui.ctx(), probe.id.with("hover"), enabled && probe.hovered());
+        glass(&p, ping_rect, 12, 0.5 * hover);
         let available = ping_rect.width() - 52.;
         let text_width = measure(&heading, 14.)
             .max(measure(&details, 11.))
             .min(available);
         let a = ping_center - vec2((text_width + 33.) * 0.5 - 10., 0.);
-        if busy {
-            ui.ctx().request_repaint_after(Duration::from_millis(32));
+        if busy && ui.ctx().style().animation_time > 0. {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
             let angle = (time % 1000) as f32 / 1000. * TAU;
             p.add(Shape::line(
                 (0..32)
@@ -336,25 +299,23 @@ impl Ui {
             );
         }
         let automatic = state["auto"] == true;
-        let mut auto_hover = false;
-        if disconnected.is_empty() && !self.pending {
-            let response = click(ui, auto_rect).on_hover_text(if automatic {
-                "Выключить автоматизацию"
+        let auto_ready = ready && !self.pending;
+        let response = control(ui, "auto", auto_rect, auto_ready).on_hover_text(if automatic {
+            "Выключить автоматизацию"
+        } else {
+            "Включить полную автоматизацию"
+        });
+        if auto_ready && response.clicked() {
+            if automatic {
+                self.pending = true;
+                send("options", settings(state, "auto", json!(false)));
             } else {
-                "Включить полную автоматизацию"
-            });
-            auto_hover = response.hovered();
-            if response.clicked() {
-                if automatic {
-                    self.pending = true;
-                    send("options", settings(state, "auto", json!(false)));
-                } else {
-                    self.open("auto");
-                }
+                self.open("auto");
             }
         }
-        p.rect_filled(auto_rect, 11, surface(auto_hover));
-        outline(&p, auto_rect, 11, if auto_hover { t.muted } else { t.edge });
+        let auto_hover = auto_ready && response.hovered();
+        let hover = motion(ui.ctx(), response.id.with("hover"), auto_hover);
+        glass(&p, auto_rect, 12, 0.5 * hover);
         left(
             &p,
             auto_rect.left_center() + vec2(16., 0.),
@@ -364,20 +325,7 @@ impl Ui {
         );
         let switch =
             Rect::from_center_size(auto_rect.right_center() - vec2(34., 0.), vec2(38., 22.));
-        p.rect_filled(
-            switch,
-            11,
-            if automatic { t.green } else { t.gray(75, 176) },
-        );
-        p.circle_filled(
-            switch.center() + vec2(if automatic { 8. } else { -8. }, 0.),
-            8.,
-            if automatic {
-                t.gray(22, 255)
-            } else {
-                t.gray(218, 255)
-            },
-        );
+        draw_switch(&p, response.id, switch, automatic, auto_hover, t.accent, t);
         let protection_alert = protection == Protection::Alert;
         let note = if !disconnected.is_empty() {
             disconnected
@@ -400,32 +348,16 @@ impl Ui {
         } else {
             ""
         };
-        let name = all(state)
-            .find(|v| s(&v["id"]) == selected(state))
-            .map(|v| s(&v["name"]));
-        let target = match name {
-            Some(n) => flagless(n),
-            None if state["auto"] == true && all(state).next().is_some() => {
-                "Автовыбор сервера".into()
-            }
-            None => "Сервер не выбран".into(),
-        };
-        let flagpos = pos2(center.x, r.bottom() - if compact { 54. } else { 83. });
         if !note.is_empty() {
             let note_color = if proxy_error.is_empty() && !protection_alert {
                 t.muted
             } else {
                 t.danger
             };
-            let g = p.layout(
-                note.into(),
-                FontId::proportional(12.),
-                note_color,
-                (r.width() - 42.).min(370.),
-            );
+            let g = p.layout(note.into(), FontId::proportional(12.), note_color, width);
             p.with_clip_rect(Rect::from_min_max(
                 pos2(r.left(), ping_rect.bottom()),
-                pos2(r.right(), flagpos.y - 21.),
+                pos2(r.right(), r.bottom() - 10.),
             ))
             .galley(
                 pos2(center.x - g.size().x / 2., ping_rect.bottom() + 12.),
@@ -433,22 +365,6 @@ impl Ui {
                 note_color,
             );
         }
-        flag(
-            &p,
-            name.unwrap_or_default(),
-            flagpos,
-            if compact { 30. } else { 38. },
-            t,
-        );
-        let textpos = flagpos + vec2(0., if compact { 29. } else { 39. });
-        let w = measure(&target, 15.).min(r.width() - 40.);
-        limited(
-            &p,
-            Rect::from_center_size(textpos, vec2(w + 1., 20.)),
-            &target,
-            15.,
-            t.text,
-        );
         if timer || ms(&state["check"]["nextAt"]) > 0 {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
