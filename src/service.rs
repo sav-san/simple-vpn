@@ -1,5 +1,6 @@
 //! Single owner of the persisted 0.1.2 profile store. Mutations are serialized,
 //! but the UI can always poll a snapshot while a probe or import is running.
+mod choices;
 #[cfg(all(test, not(windows)))]
 mod manual_test;
 mod refresh;

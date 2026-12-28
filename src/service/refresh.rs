@@ -223,22 +223,11 @@ impl Service {
         wanted: bool,
     ) -> R<()> {
         let old = &cfg["groups"][pos];
-        // An update may have waited in the idle queue while the user changed
-        // priorities. Merge only the current local choices by stable exit ID.
-        let saved: HashMap<_, _> = list(&old["servers"])
-            .iter()
-            .map(|s| (text(&s["id"]), Priority::of(s)))
-            .collect();
-        for server in fresh["servers"]
-            .as_array_mut()
-            .ok_or("Нет списка серверов.")?
-        {
-            let priority = saved.get(text(&server["id"])).copied().unwrap_or_default();
-            server["priority"] = json!(priority.key());
-        }
         let id = text(&old["id"]).to_owned();
         let changed = routing_changed(old, &fresh);
         let mut selected = refreshed_selection(old, &fresh, &cfg["selectedId"]);
+        // Merge at commit time, including edits made while the download was staged.
+        choices::restore(old, &mut fresh, &mut selected)?;
         migrate_grpc_choices(old, &mut fresh, &mut selected);
         cfg["selectedId"] = selected;
         cfg["groups"][pos] = fresh;
@@ -463,6 +452,7 @@ mod tests {
         let mut current = group(url, &V::Null).unwrap();
         current["servers"][0]["priority"] = json!("favorite");
         let mut next = group(&a, &current).unwrap();
+        choices::restore(&current, &mut next, &mut original).unwrap();
         migrate_grpc_choices(&current, &mut next, &mut original);
         assert_eq!(next["servers"][0]["priority"], "normal");
     }
@@ -630,6 +620,51 @@ mod tests {
             assert_eq!(
                 svc.command("state", V::Null).unwrap()["groups"][0]["title"],
                 "Manual"
+            );
+        });
+    }
+
+    #[test]
+    fn missing_server_returns_after_restart_then_an_explicit_reset_sticks() {
+        let Some(binary) = std::env::var_os("SING_BOX") else {
+            return;
+        };
+        with_profile(|svc, root| {
+            fs::create_dir(root.join("core")).unwrap();
+            fs::hard_link(&binary, &svc.binary)
+                .or_else(|_| fs::copy(&binary, &svc.binary).map(|_| ()))
+                .unwrap();
+            let update = |svc: &Arc<Service>, links: &str| {
+                let cfg = svc.inner.lock().unwrap().cfg.clone();
+                let mut next = group(links, &cfg["groups"][0]).unwrap();
+                next["url"] = cfg["groups"][0]["url"].clone();
+                svc.apply_refresh(cfg, 0, next, false).unwrap();
+                svc.command("state", V::Null).unwrap()
+            };
+            let id = svc.command("state", V::Null).unwrap()["selectedId"].clone();
+            svc.command("priority", json!({"id":id,"priority":"favorite"}))
+                .unwrap();
+            let partial = "trojan://other@uk.example:443#UK";
+            let complete = "trojan://new@new.example:443#Latvia\ntrojan://other@uk.example:443#UK";
+            let state = update(svc, partial);
+            assert!(state["groups"][0].get("priorityHistory").is_none());
+            let saved = svc.inner.lock().unwrap().cfg["groups"][0]["priorityHistory"].clone();
+            assert_eq!(list(&saved).len(), 1);
+            for secret in ["fake", "proxy.example", "Latvia"] {
+                assert!(!saved.to_string().contains(secret));
+            }
+            let reloaded = Service::load(root.to_owned()).unwrap();
+            let state = update(&reloaded, complete);
+            let restored = &state["groups"][0]["servers"][0];
+            assert_eq!(restored["priority"], "favorite");
+            assert_ne!(restored["id"], id);
+            reloaded
+                .command("priority", json!({"id":restored["id"],"priority":"normal"}))
+                .unwrap();
+            update(&reloaded, partial);
+            assert_eq!(
+                update(&reloaded, complete)["groups"][0]["servers"][0]["priority"],
+                "normal"
             );
         });
     }

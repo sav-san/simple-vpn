@@ -130,7 +130,7 @@ impl Ui {
         let direct = crate::config::direct_only(state);
         let session = active && !direct && proxy_error.is_empty();
         let switching = session && state["phase"] == "switching";
-        let online = session && !switching;
+        let online = session && state["phase"] == "online";
         let offline =
             state["phase"] == "offline" || !disconnected.is_empty() || !proxy_error.is_empty();
         let wanted = state["wanted"] == true;
@@ -144,6 +144,8 @@ impl Ui {
             "Напрямую"
         } else if switching {
             "Переключение…"
+        } else if session && state["phase"] == "degraded" {
+            "Проверяем связь…"
         } else if online {
             "Подключено"
         } else if wanted {
@@ -153,24 +155,59 @@ impl Ui {
         };
         let time = now();
         let timer = session && ms(&state["started"]) > 0;
-        // Keep the command, selected endpoint and tools together even when
-        // maximized. Leave space below the controls for protection notices.
-        let row_gap = if compact { 140. } else { 160. };
-        let center = r.center() - vec2(0., row_gap * 0.5 + 8.);
+        let measure = |text: &str, size: f32| {
+            p.layout_no_wrap(text.into(), FontId::proportional(size), t.text)
+                .size()
+                .x
+        };
         let width = (r.width() - 42.).min(370.);
-        let button = Rect::from_center_size(center, vec2(238., if compact { 68. } else { 76. }));
-        let protection = Protection::read(state);
+        let radius = if compact { 70. } else { 80. };
+        let gap = if compact {
+            24.
+        } else {
+            ((r.height() - 544.) * 0.5).max(32.)
+        };
+        let center = pos2(r.center().x, picker.bottom() + gap + radius);
+        let under = center + vec2(0., radius);
+        let button = Rect::from_center_size(center, Vec2::splat(2. * radius));
+        let id = ui.make_persistent_id("power");
+        let show_time = motion(ui.ctx(), id.with("timer"), timer);
+        let title = under + vec2(0., 35. - 8. * show_time);
+        let caption = Rect::from_center_size(title, vec2(measure(status, 19.) + 12., 28.));
         let ready = disconnected.is_empty();
-        let power = control(ui, "power", button, ready).on_hover_text(
-            if wanted && protection == Protection::Active {
-                "Отключить VPN. Соединения с маршрутом «Через VPN» будут заблокированы."
-            } else if wanted {
-                "Отключить"
+        // Keep one keyboard target, but ignore the corners of the circle's
+        // bounding box and the gap between the button and its status label.
+        let power = ui.interact(
+            button.union(caption),
+            id,
+            if ready {
+                Sense::click()
             } else {
-                "Подключить"
+                Sense::hover()
             },
         );
-        if ready && power.clicked() {
+        let hit = |pos: Pos2| center.distance(pos) <= radius || caption.contains(pos);
+        let over = ready && power.hover_pos().is_some_and(hit);
+        let down = ready
+            && power.is_pointer_button_down_on()
+            && power.interact_pointer_pos().is_some_and(hit);
+        let clicked = ready
+            && power.clicked()
+            && (!power.clicked_by(PointerButton::Primary)
+                || power.interact_pointer_pos().is_some_and(hit));
+        let protection = Protection::read(state);
+        if over {
+            power
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if wanted && protection == Protection::Active {
+                    "Отключить VPN. Соединения с маршрутом «Через VPN» будут заблокированы."
+                } else if wanted {
+                    "Отключить"
+                } else {
+                    "Подключить"
+                });
+        }
+        if clicked {
             if wanted {
                 send("stop", V::Null)
             } else if all(state).next().is_none() {
@@ -179,43 +216,83 @@ impl Ui {
                 send("connect", V::Null)
             }
         }
-        let lit = motion(ui.ctx(), power.id.with("online"), online);
-        let hover = motion(ui.ctx(), power.id.with("hover"), ready && power.hovered());
-        let press = motion(
-            ui.ctx(),
-            power.id.with("press"),
-            power.is_pointer_button_down_on(),
+        let hover = motion(ui.ctx(), id.with("hover"), over);
+        let press = motion(ui.ctx(), id.with("press"), down);
+        let size = radius + 1.5 * hover - 4. * press;
+        // Only a confirmed VPN session can light the rim. A single ripple
+        // finishes on its own and is skipped when Windows disables motion.
+        let duration = if online {
+            ui.ctx().style().animation_time * 2.5
+        } else {
+            0.
+        };
+        let progress = ui
+            .ctx()
+            .animate_bool_with_time(id.with("online"), online, duration);
+        let lit = 1. - (1. - progress).powi(3);
+        let face = Rect::from_center_size(center, Vec2::splat(2. * size));
+        glass(
+            &p,
+            face,
+            size.ceil() as u8,
+            0.10 + 0.62 * lit + 0.28 * hover,
         );
-        let show_time = motion(ui.ctx(), power.id.with("timer"), timer);
-        let face = button.shrink(1.5 * press);
-        glass(&p, face, 16, 0.18 + 0.47 * lit + 0.35 * hover);
-        // Only the visual treatment interpolates. Always display the current
-        // service state immediately, including failures and disconnection.
         let color = if offline { t.danger } else { t.text };
+        if online {
+            let pulse = 4. * progress * (1. - progress);
+            if pulse > 0. {
+                p.circle_stroke(
+                    center,
+                    size + 15. * progress,
+                    Stroke::new(2., t.emphasis.gamma_multiply(0.35 * pulse)),
+                );
+            }
+            // Fade smoothly to transparent on both sides of the lit edge.
+            let mut halo = Mesh::default();
+            let peak = Color32::WHITE.gamma_multiply(0.145 * lit);
+            for i in 0..=96 {
+                let ray = Vec2::angled(TAU * i as f32 / 96.);
+                halo.colored_vertex(center + ray * (size - 7.), Color32::TRANSPARENT);
+                halo.colored_vertex(center + ray * size, peak);
+                halo.colored_vertex(center + ray * (size + 11.), Color32::TRANSPARENT);
+                if i > 0 {
+                    let k = 3 * i;
+                    for j in [k, k + 1] {
+                        halo.add_triangle(j - 3, j - 2, j);
+                        halo.add_triangle(j, j - 2, j + 1);
+                    }
+                }
+            }
+            p.add(halo);
+            p.circle_stroke(
+                center,
+                size - 0.8,
+                Stroke::new(1.6, t.emphasis.gamma_multiply(lit * 0.78)),
+            );
+        }
         icon(
             &p,
             "power",
-            center - vec2(72., 0.),
-            33. + 2. * lit + 1.5 * hover - 2. * press,
-            color.gamma_multiply(0.75 + 0.25 * lit.max(hover)),
+            center,
+            size * (0.63 + 0.09 * lit),
+            color.gamma_multiply(if offline {
+                1.
+            } else {
+                0.65 + 0.35 * lit.max(hover)
+            }),
         );
-        let title = center - vec2(35., 10. * show_time);
-        left(&p, title, status, 18., color);
+        label(&p, title, Align2::CENTER_CENTER, status, 19., color);
         if timer {
-            left(
+            label(
                 &p,
-                title + vec2(0., 23.),
+                under + vec2(0., 50.),
+                Align2::CENTER_CENTER,
                 &clock(time - ms(&state["started"])),
-                13.,
+                14.,
                 t.muted.gamma_multiply(0.25 + 0.75 * show_time),
             );
         }
 
-        let measure = |text: &str, size: f32| {
-            p.layout_no_wrap(text.into(), FontId::proportional(size), t.text)
-                .size()
-                .x
-        };
         let name = all(state)
             .find(|v| s(&v["id"]) == selected(state))
             .map(|v| s(&v["name"]));
@@ -226,9 +303,15 @@ impl Ui {
             }
             None => "Сервер не выбран".into(),
         };
-        let row = Rect::from_center_size(center + vec2(0., row_gap), vec2(width, 56.));
+        let row = Rect::from_center_size(
+            under + vec2(0., if compact { 101. } else { 111. }),
+            vec2(width, 56.),
+        );
         let w = measure(&target, 16.).min(width - 40.);
-        let flagpos = pos2(center.x - 0.5 * w - 5., (button.bottom() + row.top()) * 0.5);
+        let flagpos = pos2(
+            center.x - 0.5 * w - 5.,
+            row.bottom() + ((r.bottom() - row.bottom()) * 0.40).min(100.),
+        );
         flag(&p, name.unwrap_or_default(), flagpos, 26., t);
         let caption = bounds(flagpos.x + 23., flagpos.y - 12., w + 1., 24.);
         limited(&p, caption, &target, 16., t.text);
@@ -356,11 +439,11 @@ impl Ui {
             };
             let g = p.layout(note.into(), FontId::proportional(12.), note_color, width);
             p.with_clip_rect(Rect::from_min_max(
-                pos2(r.left(), ping_rect.bottom()),
+                pos2(r.left(), flagpos.y + 16.),
                 pos2(r.right(), r.bottom() - 10.),
             ))
             .galley(
-                pos2(center.x - g.size().x / 2., ping_rect.bottom() + 12.),
+                pos2(center.x - g.size().x / 2., flagpos.y + 24.),
                 g,
                 note_color,
             );

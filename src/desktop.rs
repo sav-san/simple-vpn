@@ -1,4 +1,4 @@
-mod backdrop;
+pub(crate) mod backdrop;
 
 use crate::{channel, config::sorted_rules, startup, ui::Ui, windows};
 use eframe::egui::{self, ViewportCommand as Cmd};
@@ -256,19 +256,20 @@ struct App {
     _tray: tray_icon::TrayIcon,
     quit: bool,
     translucent: bool,
+    light: bool,
 }
 impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         if self.translucent {
             [0.; 4]
         } else {
-            egui::Color32::from_gray(12).to_normalized_gamma_f32()
+            egui::Color32::from_gray(if self.light { 245 } else { 12 }).to_normalized_gamma_f32()
         }
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if backdrop::changed() {
-            let translucent = backdrop::apply(self.window.hwnd as _, ctx);
+            let translucent = backdrop::apply(self.window.hwnd as _, ctx, self.light);
             if self.translucent != translucent {
                 // glow clears the frame before App::update.
                 self.translucent = translucent;
@@ -324,6 +325,11 @@ impl eframe::App for App {
             .render(ctx, &self.state, &self.stats, &mut |cmd, data| {
                 window.send(cmd, data)
             });
+        if self.light != self.ui.is_light() {
+            self.light = self.ui.is_light();
+            backdrop::set_light(self.window.hwnd as _, self.light);
+            ctx.request_repaint();
+        }
         self.analytics
             .store(self.ui.analytics_open(), Ordering::Relaxed);
     }
@@ -501,7 +507,8 @@ pub fn run() -> Result<()> {
             {
                 return Err("Could not start in the notification area".into());
             }
-            let translucent = backdrop::init(window.hwnd as _, &window.ctx);
+            let light = crate::ui::light_theme();
+            let translucent = backdrop::init(window.hwnd as _, &window.ctx, light);
             let tray = window.tray(tray).map_err(|e| e.to_string())?;
             let second = window.clone();
             channel::serve(&endpoint, move |cmd, data| {
@@ -573,6 +580,7 @@ pub fn run() -> Result<()> {
             });
             Ok(Box::new(App {
                 translucent,
+                light,
                 saved_options: None,
                 window,
                 rx,

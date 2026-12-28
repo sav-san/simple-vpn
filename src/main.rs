@@ -16,6 +16,9 @@ mod notices;
 #[cfg(windows)]
 mod popup;
 #[cfg(all(test, not(windows)))]
+#[path = "popup/glass.rs"]
+mod popup_glass;
+#[cfg(all(test, not(windows)))]
 mod preview;
 mod priority;
 mod profiles;

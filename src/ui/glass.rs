@@ -11,14 +11,6 @@ pub(super) fn motion(ctx: &Context, id: Id, enabled: bool) -> f32 {
     x * x * (3. - 2. * x)
 }
 
-fn ink(dark: bool, alpha: f32) -> Color32 {
-    if dark {
-        Color32::WHITE.gamma_multiply(alpha / 255.)
-    } else {
-        Color32::from_black_alpha((alpha * 0.74) as u8)
-    }
-}
-
 /// A rounded pane with a subtle light-catching rim. Three rings interpolate
 /// the face, one-point edge and antialias fringe without textures or a blur pass.
 pub(super) fn glass(p: &Painter, r: Rect, radius: u8, strength: f32) {
@@ -32,7 +24,23 @@ pub(super) fn glass(p: &Painter, r: Rect, radius: u8, strength: f32) {
         .max(2.);
     let aa = (0.5 / p.pixels_per_point()).min(0.5);
     let mut mesh = Mesh::default();
-    let face = |y: f32| ink(dark, 7. + active * 20. + (1. - y) * (5. + 8. * active));
+    let white = |alpha: f32| Color32::WHITE.gamma_multiply(alpha / 255.);
+    let face = |y: f32| {
+        if dark {
+            white(7. + active * 20. + (1. - y) * (5. + 8. * active))
+        } else {
+            white(25. + active * 74. + (1. - y) * (29. + 27. * active))
+        }
+    };
+    if !dark {
+        // A silver hairline keeps the clear edge visible on a white desktop.
+        outline(
+            p,
+            r.expand(0.75),
+            radius.ceil() as u8,
+            Color32::from_black_alpha((25. + active * 18.) as u8),
+        );
+    }
     mesh.colored_vertex(r.center(), face(0.5));
     let corners = [
         r.right_bottom() - vec2(radius, radius),
@@ -41,27 +49,28 @@ pub(super) fn glass(p: &Painter, r: Rect, radius: u8, strength: f32) {
         r.right_top() + vec2(-radius, radius),
     ];
     // Quarter-circle sectors, joined by straight sides. No full-window gradients.
-    const N: u32 = 6;
+    let n = 6.max((radius * 0.3).ceil() as u32);
     const STRIDE: u32 = 4;
     for (q, corner) in corners.into_iter().enumerate() {
-        for step in 0..=N {
-            let angle = (q as f32 + step as f32 / N as f32) * std::f32::consts::FRAC_PI_2;
+        for step in 0..=n {
+            let angle = (q as f32 + step as f32 / n as f32) * std::f32::consts::FRAC_PI_2;
             let unit = Vec2::angled(angle);
             let edge = corner + unit * radius;
             let y = (edge.y - r.top()) / r.height();
             // The strongest reflection sits on the upper-left bevel.
             let glint = (-unit.x - unit.y - 1.).max(0.) * 96.;
-            let rim = ink(
-                dark,
-                24. + active * 21. + (1. - y) * (24. + 24. * active) + glint,
-            );
+            let rim = if dark {
+                white(24. + active * 21. + (1. - y) * (24. + 24. * active) + glint)
+            } else {
+                white(78. + active * 28. + (1. - y) * 92. + glint)
+            };
             mesh.colored_vertex(edge - unit * (1. + aa), face(y));
             mesh.colored_vertex(edge - unit * (1. - aa), rim);
             mesh.colored_vertex(edge - unit * aa, rim);
             mesh.colored_vertex(edge + unit * aa, Color32::TRANSPARENT);
         }
     }
-    let count = 4 * (N + 1);
+    let count = 4 * (n + 1);
     for i in 0..count {
         let a = 1 + STRIDE * i;
         let b = 1 + STRIDE * ((i + 1) % count);
@@ -92,7 +101,7 @@ pub(super) fn draw_switch(
     p.rect_filled(
         track.shrink(1.),
         radius as u8,
-        accent.gamma_multiply(0.22 * x),
+        accent.gamma_multiply(if t.light { 0.12 + 0.68 * x } else { 0.22 * x }),
     );
     // The thumb elongates slightly while moving, without overshooting its track.
     let diameter = track.height() - 6. + focus;
@@ -102,9 +111,26 @@ pub(super) fn draw_switch(
         radius as u8,
         Color32::from_black_alpha(65),
     );
-    p.rect_filled(thumb, radius as u8, t.text.gamma_multiply(0.40 + 0.36 * x));
+    p.rect_filled(
+        thumb,
+        radius as u8,
+        if t.light {
+            Color32::WHITE
+        } else {
+            t.text.gamma_multiply(0.40 + 0.36 * x)
+        },
+    );
     glass(p, thumb, radius as u8, 0.8);
-    outline(p, thumb, radius as u8, t.text.gamma_multiply(0.7));
+    outline(
+        p,
+        thumb,
+        radius as u8,
+        if t.light {
+            Color32::WHITE
+        } else {
+            t.text.gamma_multiply(0.7)
+        },
+    );
 }
 
 #[cfg(test)]

@@ -295,25 +295,37 @@ impl Theme {
         };
         Self {
             light,
-            // Dialogs and transient overlays stay opaque even over busy windows.
+            // Dense surfaces for text over other controls.
             base: g(27, 249),
             backdrop: if light {
-                Color32::from_gray(249).gamma_multiply_u8(229)
+                Color32::WHITE.gamma_multiply_u8(164)
             } else {
                 Color32::from_rgb(12, 12, 13).gamma_multiply_u8(202)
             },
             bar: if light {
-                ink(5)
+                Color32::WHITE.gamma_multiply_u8(35)
             } else {
                 Color32::from_black_alpha(30)
             },
-            row: ink(6),
-            hover: ink(14),
-            selected: ink(32),
+            row: if light {
+                Color32::WHITE.gamma_multiply_u8(48)
+            } else {
+                ink(6)
+            },
+            hover: if light {
+                Color32::WHITE.gamma_multiply_u8(84)
+            } else {
+                ink(14)
+            },
+            selected: if light {
+                Color32::WHITE.gamma_multiply_u8(153)
+            } else {
+                ink(32)
+            },
             line: ink(24),
             edge: ink(49),
-            text: g(245, 23),
-            muted: g(193, 72),
+            text: g(245, 18),
+            muted: g(193, 54),
             accent: g(244, 26),
             contrast: g(18, 255),
             danger: if light {
@@ -345,6 +357,12 @@ fn theme_path() -> Option<std::path::PathBuf> {
             .join("light")
     })
 }
+pub(crate) fn light_theme() -> bool {
+    theme_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .is_some_and(|v| v == b"1")
+}
+
 #[derive(Default)]
 pub struct Ui {
     logo: Option<egui::TextureHandle>,
@@ -378,6 +396,13 @@ pub struct Ui {
     journal_open: bool,
 }
 impl Ui {
+    pub(crate) fn is_light(&self) -> bool {
+        self.light
+    }
+    #[cfg(test)]
+    pub(crate) fn set_preview_light(&mut self, light: bool) {
+        self.light = light;
+    }
     pub fn analytics_open(&self) -> bool {
         self.page == "analytics"
     }
@@ -524,9 +549,7 @@ impl Ui {
                         .join("rule-groups.json"),
                 );
             }
-            self.light = theme_path()
-                .and_then(|path| std::fs::read(path).ok())
-                .is_some_and(|v| v == b"1");
+            self.light = light_theme();
             self.page = "servers";
             self.range = 5;
         }
@@ -664,8 +687,16 @@ impl Ui {
                             pos2(w * 0.5, h - 33. - g.size().y * 0.5),
                             g.size() + vec2(36., 24.),
                         );
-                        ui.painter().rect_filled(r, 8, t.base);
-                        outline(ui.painter(), r, 8, t.edge);
+                        let duration = ctx.style().animation_time.min(0.16);
+                        let mut r = r;
+                        if when.elapsed().as_secs_f32() < duration {
+                            let remaining = 1. - when.elapsed().as_secs_f32() / duration;
+                            r = r.translate(vec2(0., 10. * remaining * remaining));
+                            ctx.request_repaint();
+                        }
+                        ui.painter()
+                            .rect_filled(r, 16, t.base.gamma_multiply_u8(229));
+                        glass(ui.painter(), r, 16, 0.78);
                         ui.painter().galley(r.min + vec2(18., 12.), g, t.text);
                         ctx.request_repaint_after(Duration::from_millis(500));
                     }
@@ -866,32 +897,39 @@ impl Ui {
         p.vline(w - 0.5, 30.0..=h, Stroke::new(1., t.line));
         p.hline(14.0..=w - 14., h - 54., Stroke::new(1., t.line));
         let show_labels = wide && !self.compact_sidebar || self.expanded;
-        // Move only the highlight. Navigation buttons remain fixed hit targets.
+        // A single layout for painting, hit testing and the selection.
+        // Interpolate row indices so a resize always keeps About bottom-aligned.
+        let item = |i: usize| {
+            let y = if NAV[i].0 == "about" {
+                h - 46.
+            } else {
+                35. + i as f32 * 45.
+            };
+            bounds(9., y, w - 18., 38.)
+        };
         if let Some(index) = NAV.iter().position(|&(page, _)| page == self.page) {
-            let target = 35. + index as f32 * 45.;
             let duration = ui.ctx().style().animation_time;
-            let y = if duration > 0. {
+            let position = if duration > 0. {
                 ui.ctx().animate_value_with_time(
                     ui.id().with("nav-highlight"),
-                    target,
+                    index as f32,
                     duration.min(0.16),
                 )
             } else {
-                target
-            };
-            glass(&p, bounds(9., y, w - 18., 38.), 12, 0.82);
+                index as f32
+            }
+            .clamp(0., (NAV.len() - 1) as f32);
+            let start = item(position.floor() as usize);
+            let end = item(position.ceil() as usize);
+            glass(
+                &p,
+                start.translate((end.min - start.min) * position.fract()),
+                12,
+                0.82,
+            );
         }
         for (i, (key, text)) in NAV.iter().copied().enumerate() {
-            let r = bounds(
-                9.,
-                if key == "about" {
-                    h - 46.
-                } else {
-                    35. + i as f32 * 45.
-                },
-                w - 18.,
-                38.,
-            );
+            let r = item(i);
             let mut b = click(ui, r);
             if !show_labels {
                 b = b.on_hover_text(text);

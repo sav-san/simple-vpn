@@ -167,7 +167,11 @@ impl Preview {
             }
         }
         if let Some(name) = name {
-            let mut canvas = RgbImage::new(width, height);
+            let mut canvas = if self.ui.is_light() {
+                RgbImage::from_pixel(width, height, Rgb([148, 173, 202]))
+            } else {
+                RgbImage::new(width, height)
+            };
             let meshes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
             assert!(!meshes.is_empty());
             for item in meshes {
@@ -206,7 +210,20 @@ impl Preview {
                 "-Processes" => &["Запущенные приложения", "Mail.exe", "Music.exe"],
                 _ => &[],
             };
-            if !labels.is_empty() {
+            if name == "-About" {
+                assert!(canvas.get_pixel(18, height - 27)[0] > canvas.get_pixel(18, 324)[0] + 10);
+            }
+            if self.ui.is_light() {
+                assert!(
+                    canvas.pixels().filter(|p| p[0] < 100).count() > 2000,
+                    "missing light theme text"
+                );
+                let bg = canvas.get_pixel(width - 8, height / 2);
+                assert!(
+                    bg[0] > 170 && bg[2] > bg[0] + 6,
+                    "need a translucent light surface"
+                );
+            } else if !labels.is_empty() {
                 for &label in labels {
                     let center = self.center(label);
                     let top = center.y as u32 - 9;
@@ -1245,6 +1262,37 @@ fn glass_preview() {
         app.frame(&state, &Value::Null, vec![], None);
     }
     app.frame(&state, &Value::Null, vec![], Some("-Compact"));
+    app.click(&state, &Value::Null, pos2(32., 543.));
+    app.center("О приложении");
+    app.frame(&state, &Value::Null, vec![], Some("-About"));
+    app.click(&state, &Value::Null, pos2(32., 144.));
+    app.size = Some((1120, 662));
+    app.ui.set_preview_light(true);
+    for _ in 0..3 {
+        app.frame(&state, &Value::Null, vec![], None);
+    }
+    app.frame(&state, &Value::Null, vec![], Some("-Light"));
+    app.center("Подключено");
+    state["wanted"] = json!(false);
+    state["phase"] = json!("stopped");
+    for _ in 0..4 {
+        app.frame(&state, &Value::Null, vec![], None);
+    }
+    app.frame(&state, &Value::Null, vec![], Some("-LightOff"));
+    app.center("Отключено");
+    app.click_label(&state, "Настройки");
+    app.frame(&state, &Value::Null, vec![], Some("-LightSettings"));
+}
+
+#[test]
+fn round_button_has_no_clickable_corners() {
+    let state = fixture(crate::now());
+    let mut app = Preview::default();
+    app.frame(&state, &Value::Null, vec![], None);
+    app.click(&state, &Value::Null, pos2(709., 144.));
+    assert!(app.actions.is_empty());
+    app.click(&state, &Value::Null, pos2(777., 212.));
+    assert_eq!(app.actions, vec!["stop"]);
 }
 
 #[test]

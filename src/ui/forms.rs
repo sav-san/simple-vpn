@@ -941,13 +941,18 @@ impl Ui {
             _ => "Добавить приложение",
         };
         let frame = Frame::NONE
-            .fill(t.base)
+            .fill(t.base.gamma_multiply_u8(245))
             .stroke(Stroke::new(1., t.edge))
             .corner_radius(14)
             .inner_margin(22);
         let mut close = false;
         let focus = std::mem::take(&mut self.autofocus);
-        let res=Modal::new(Id::new(("modal",key))).frame(frame).backdrop_color(Color32::from_black_alpha(140)).show(ctx,|ui|{
+        let veil = if t.light {
+            Color32::WHITE.gamma_multiply_u8(126)
+        } else {
+            Color32::from_black_alpha(140)
+        };
+        let res=Modal::new(Id::new(("modal",key))).frame(frame).backdrop_color(veil).show(ctx,|ui|{
             ui.set_width(384.);
             ui.spacing_mut().item_spacing=Vec2::ZERO;
             ui.visuals_mut().override_text_color=Some(t.text);

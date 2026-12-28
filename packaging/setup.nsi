@@ -3,7 +3,7 @@ Unicode True
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define APP "SimpleVPN"
-!define VERSION "0.3.0"
+!define VERSION "0.3.1"
 ; Key the Shell icon by the first 12 hex digits of app.ico's SHA-256.
 ; Explorer can cache an older executable icon even after the EXE is replaced.
 !define SHELL_ICON "${APP}-faba576997f4.ico"
