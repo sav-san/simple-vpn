@@ -29,7 +29,7 @@ pub(super) fn glass(p: &Painter, r: Rect, radius: u8, strength: f32) {
         if dark {
             white(7. + active * 20. + (1. - y) * (5. + 8. * active))
         } else {
-            white(25. + active * 74. + (1. - y) * (29. + 27. * active))
+            white(5. + active * 34. + (1. - y).powi(2) * (19. + 23. * active))
         }
     };
     if !dark {
@@ -62,7 +62,7 @@ pub(super) fn glass(p: &Painter, r: Rect, radius: u8, strength: f32) {
             let rim = if dark {
                 white(24. + active * 21. + (1. - y) * (24. + 24. * active) + glint)
             } else {
-                white(78. + active * 28. + (1. - y) * 92. + glint)
+                white(34. + active * 24. + (1. - y).powi(2) * 128. + glint)
             };
             mesh.colored_vertex(edge - unit * (1. + aa), face(y));
             mesh.colored_vertex(edge - unit * (1. - aa), rim);

@@ -87,6 +87,20 @@ fn triangle(canvas: &mut RgbImage, texture: &ColorImage, clip: Rect, vertices: [
     }
 }
 
+// A stand-in for an already blurred desktop in the offline renderer only.
+// Distinct colours let us measure the lens transmission in final pixels.
+fn desktop(x: f32, y: f32) -> Rgb<u8> {
+    let band = |d: f32| (-d * d).exp();
+    let blue = band((y - 0.66 + 0.21 * (x * 5.2).sin()) * 4.4);
+    let rose = band((y - 0.49 - 0.26 * (x * 4.7 + 0.8).cos()) * 5.);
+    let sky = band((x + 0.6 * y - 0.92) * 2.8);
+    Rgb([
+        (148. + 44. * sky + 58. * rose - 46. * blue) as u8,
+        (155. + 41. * sky + 18. * rose - 25. * blue) as u8,
+        (238. + 11. * sky - 22. * rose - 14. * blue) as u8,
+    ])
+}
+
 #[derive(Default)]
 struct Preview {
     ctx: Context,
@@ -94,6 +108,7 @@ struct Preview {
     textures: HashMap<TextureId, ColorImage>,
     time: f64,
     size: Option<(u32, u32)>,
+    unfocused: bool,
     labels: Vec<(String, Pos2)>,
     actions: Vec<String>,
     options: Vec<Value>,
@@ -109,12 +124,14 @@ impl Preview {
         let (width, height) = self.size.unwrap_or((WIDTH, HEIGHT));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
         self.time += 0.1;
-        let input = RawInput {
+        let mut input = RawInput {
+            focused: !self.unfocused,
             screen_rect: Some(screen),
             time: Some(self.time),
             events,
             ..Default::default()
         };
+        input.viewports.get_mut(&input.viewport_id).unwrap().focused = Some(input.focused);
         let output = self.ctx.run(input, |ctx| {
             self.ui.render(ctx, state, data, &mut |cmd, data| {
                 if cmd == "options" {
@@ -167,8 +184,11 @@ impl Preview {
             }
         }
         if let Some(name) = name {
-            let mut canvas = if self.ui.is_light() {
-                RgbImage::from_pixel(width, height, Rgb([148, 173, 202]))
+            let colour = self.ui.is_light()
+                || matches!(name, "-Glass" | "-GlassInactive" | "-Compact" | "-About");
+            let background = |x, y| desktop(x as f32 / width as f32, y as f32 / height as f32);
+            let mut canvas = if colour {
+                RgbImage::from_fn(width, height, background)
             } else {
                 RgbImage::new(width, height)
             };
@@ -213,15 +233,30 @@ impl Preview {
             if name == "-About" {
                 assert!(canvas.get_pixel(18, height - 27)[0] > canvas.get_pixel(18, 324)[0] + 10);
             }
+            if colour {
+                // Both active and unfocused frames must preserve the same
+                // amount of the background in the clear part of the window.
+                for y in [height / 5, height / 2, height * 4 / 5] {
+                    let x = width - 8;
+                    let original = background(x, y);
+                    let pixel = canvas.get_pixel(x, y);
+                    let chroma = |p: &Rgb<u8>| p[2] as f32 - p[0] as f32;
+                    let transmitted = chroma(pixel) / chroma(&original);
+                    let range = if self.ui.is_light() {
+                        0.78..=0.93
+                    } else {
+                        0.15..=0.30
+                    };
+                    assert!(
+                        range.contains(&transmitted),
+                        "{name} at {x},{y}: {transmitted}"
+                    );
+                }
+            }
             if self.ui.is_light() {
                 assert!(
-                    canvas.pixels().filter(|p| p[0] < 100).count() > 2000,
+                    canvas.pixels().filter(|p| p[0] < 80).count() > 2000,
                     "missing light theme text"
-                );
-                let bg = canvas.get_pixel(width - 8, height / 2);
-                assert!(
-                    bg[0] > 170 && bg[2] > bg[0] + 6,
-                    "need a translucent light surface"
                 );
             } else if !labels.is_empty() {
                 for &label in labels {
@@ -1257,6 +1292,15 @@ fn glass_preview() {
     };
     app.frame(&state, &Value::Null, vec![], None);
     app.frame(&state, &Value::Null, vec![], Some("-Glass"));
+    app.unfocused = true;
+    app.frame(
+        &state,
+        &Value::Null,
+        vec![Event::WindowFocused(false)],
+        Some("-GlassInactive"),
+    );
+    app.unfocused = false;
+    app.frame(&state, &Value::Null, vec![Event::WindowFocused(true)], None);
     app.size = Some((880, 570));
     for _ in 0..3 {
         app.frame(&state, &Value::Null, vec![], None);
@@ -1272,6 +1316,15 @@ fn glass_preview() {
         app.frame(&state, &Value::Null, vec![], None);
     }
     app.frame(&state, &Value::Null, vec![], Some("-Light"));
+    app.unfocused = true;
+    app.frame(
+        &state,
+        &Value::Null,
+        vec![Event::WindowFocused(false)],
+        Some("-LightInactive"),
+    );
+    app.unfocused = false;
+    app.frame(&state, &Value::Null, vec![Event::WindowFocused(true)], None);
     app.center("Подключено");
     state["wanted"] = json!(false);
     state["phase"] = json!("stopped");

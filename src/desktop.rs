@@ -255,24 +255,20 @@ struct App {
     analytics: Arc<AtomicBool>,
     _tray: tray_icon::TrayIcon,
     quit: bool,
-    translucent: bool,
+    surface: backdrop::Surface,
     light: bool,
 }
 impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        if self.translucent {
-            [0.; 4]
-        } else {
-            egui::Color32::from_gray(if self.light { 245 } else { 12 }).to_normalized_gamma_f32()
-        }
+        self.surface.clear_color(self.light)
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if backdrop::changed() {
-            let translucent = backdrop::apply(self.window.hwnd as _, ctx, self.light);
-            if self.translucent != translucent {
+            let surface = backdrop::apply(self.window.hwnd as _, ctx, self.light);
+            if self.surface != surface {
                 // glow clears the frame before App::update.
-                self.translucent = translucent;
+                self.surface = surface;
                 ctx.request_repaint();
             }
         }
@@ -327,7 +323,7 @@ impl eframe::App for App {
             });
         if self.light != self.ui.is_light() {
             self.light = self.ui.is_light();
-            backdrop::set_light(self.window.hwnd as _, self.light);
+            self.surface = backdrop::apply(self.window.hwnd as _, ctx, self.light);
             ctx.request_repaint();
         }
         self.analytics
@@ -508,7 +504,7 @@ pub fn run() -> Result<()> {
                 return Err("Could not start in the notification area".into());
             }
             let light = crate::ui::light_theme();
-            let translucent = backdrop::init(window.hwnd as _, &window.ctx, light);
+            let surface = backdrop::init(window.hwnd as _, &window.ctx, light);
             let tray = window.tray(tray).map_err(|e| e.to_string())?;
             let second = window.clone();
             channel::serve(&endpoint, move |cmd, data| {
@@ -579,7 +575,7 @@ pub fn run() -> Result<()> {
                 }
             });
             Ok(Box::new(App {
-                translucent,
+                surface,
                 light,
                 saved_options: None,
                 window,

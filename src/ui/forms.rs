@@ -948,7 +948,7 @@ impl Ui {
         let mut close = false;
         let focus = std::mem::take(&mut self.autofocus);
         let veil = if t.light {
-            Color32::WHITE.gamma_multiply_u8(126)
+            Color32::from_gray(196).gamma_multiply_u8(83)
         } else {
             Color32::from_black_alpha(140)
         };

@@ -136,16 +136,8 @@ fn outline(p: &Painter, r: Rect, radius: u8, col: Color32) {
     p.rect_stroke(r, radius, Stroke::new(1., col), StrokeKind::Inside);
 }
 fn flag(p: &Painter, name: &str, at: Pos2, size: f32, t: Theme) {
-    if let Some(texture) = crate::flags::flag(p.ctx(), name) {
-        p.image(
-            texture,
-            Rect::from_center_size(at, Vec2::splat(size)),
-            bounds(0., 0., 1., 1.),
-            Color32::WHITE,
-        );
-    } else {
-        p.circle_filled(at, size * 0.5, t.edge);
-        icon(p, "servers", at, size * 0.8, t.text);
+    if !crate::flags::paint(p, name, at, size) {
+        icon(p, "servers", at, size * 0.72, t.text);
     }
 }
 fn segments(ui: &mut egui::Ui, r: Rect, items: &[&str], selected: usize, t: Theme) -> usize {
@@ -296,40 +288,30 @@ impl Theme {
         Self {
             light,
             // Dense surfaces for text over other controls.
-            base: g(27, 249),
+            base: g(27, 217),
+            // Leave most of the native blur visible. Give the clear lens a
+            // neutral floor, with specular highlights confined to its edges.
             backdrop: if light {
-                Color32::WHITE.gamma_multiply_u8(164)
+                Color32::from_gray(222).gamma_multiply_u8(40)
             } else {
                 Color32::from_rgb(12, 12, 13).gamma_multiply_u8(202)
             },
             bar: if light {
-                Color32::WHITE.gamma_multiply_u8(35)
+                Color32::WHITE.gamma_multiply_u8(11)
             } else {
                 Color32::from_black_alpha(30)
             },
-            row: if light {
-                Color32::WHITE.gamma_multiply_u8(48)
-            } else {
-                ink(6)
-            },
-            hover: if light {
-                Color32::WHITE.gamma_multiply_u8(84)
-            } else {
-                ink(14)
-            },
-            selected: if light {
-                Color32::WHITE.gamma_multiply_u8(153)
-            } else {
-                ink(32)
-            },
-            line: ink(24),
-            edge: ink(49),
-            text: g(245, 18),
-            muted: g(193, 54),
+            row: Color32::WHITE.gamma_multiply_u8(if light { 19 } else { 6 }),
+            hover: Color32::WHITE.gamma_multiply_u8(if light { 38 } else { 14 }),
+            selected: Color32::WHITE.gamma_multiply_u8(if light { 73 } else { 32 }),
+            line: ink(if light { 34 } else { 24 }),
+            edge: ink(if light { 62 } else { 49 }),
+            text: g(245, 9),
+            muted: g(193, 31),
             accent: g(244, 26),
             contrast: g(18, 255),
             danger: if light {
-                Color32::from_rgb(181, 41, 70)
+                Color32::from_rgb(136, 16, 40)
             } else {
                 Color32::from_rgb(255, 152, 152)
             },

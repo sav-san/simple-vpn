@@ -5,27 +5,31 @@ use super::{
     WM_NCDESTROY, WPARAM,
 };
 use std::{
+    ffi::c_void,
     mem::size_of,
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
 };
 use windows_sys::{
-    core::w,
+    core::{s, w},
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
         Graphics::{
             Dwm::*,
             Gdi::{CreateRectRgn, DeleteObject, InvalidateRect},
         },
-        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+        },
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            Controls::MARGINS,
             WindowsAndMessaging::{
                 GetWindowLongW, SetWindowLongW, SetWindowPos, SystemParametersInfoW, GWL_STYLE,
                 SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, STYLESTRUCT, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_DWMCOMPOSITIONCHANGED,
-                WM_SETTINGCHANGE, WM_STYLECHANGING, WM_THEMECHANGED, WS_CAPTION,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE,
+                WM_DWMCOMPOSITIONCHANGED, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_THEMECHANGED,
+                WS_CAPTION,
             },
         },
     },
@@ -51,7 +55,9 @@ unsafe extern "system" fn observe(
         WM_NCDESTROY => {
             RemoveWindowSubclass(hwnd, Some(observe), id);
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+        // Reinstall the same material after both activation and deactivation.
+        // Let winit handle focus normally, including keyboard and tray state.
+        WM_ACTIVATE | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
             CHANGED.store(true, Ordering::Relaxed);
             InvalidateRect(hwnd, null(), 0);
         }
@@ -64,11 +70,11 @@ pub(super) fn changed() -> bool {
     CHANGED.swap(false, Ordering::Relaxed)
 }
 
-pub(super) fn init(hwnd: HWND, ctx: &egui::Context, light: bool) -> bool {
+pub(super) fn init(hwnd: HWND, ctx: &egui::Context, light: bool) -> Surface {
     unsafe {
         SetWindowSubclass(hwnd, Some(observe), 2, 0);
-        // Extending the DWM frame exposes native caption glyphs behind our
-        // controls even with zero non-client area. Keep resize and menu styles.
+        // A transparent client can expose native caption glyphs underneath
+        // our controls. Keep the resize and menu styles.
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         if style & WS_CAPTION != 0 {
             SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_CAPTION) as i32);
@@ -140,38 +146,69 @@ pub(crate) fn animations_enabled() -> bool {
     animate != 0
 }
 
-pub(super) fn set_light(hwnd: HWND, light: bool) {
-    attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(!light));
+// The Win11 transient-window backdrop owns its tint and replaces the blur
+// with an opaque surface on deactivation. Use a per-window accent over a
+// separate alpha channel instead. No screen capture or polling is involved.
+#[repr(C)]
+struct AccentPolicy {
+    state: u32,
+    flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
 }
 
-// glutin's regular window format already has 8 alpha bits. Requesting a
-// "transparent" GL config also requires WGL_TRANSPARENT_ARB (color keying)
-// and can leave eframe with no compatible pixel format on some drivers.
-pub(super) fn apply(hwnd: HWND, ctx: &egui::Context, light: bool) -> bool {
-    let animate = animations_enabled();
-    ctx.all_styles_mut(|style| style.animation_time = if animate { 0.16 } else { 0. });
-    set_light(hwnd, light);
-    if !allowed() {
-        // An opaque clear covers the whole client even after a theme change.
-        attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+#[repr(C)]
+struct CompositionAttribute {
+    attribute: u32,
+    data: *mut c_void,
+    size: usize,
+}
+
+fn accent(hwnd: HWND, enabled: bool) -> bool {
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const DISABLED: u32 = 0;
+    const BLUR: u32 = 3;
+    const ACRYLIC: u32 = 4;
+    type SetAttribute = unsafe extern "system" fn(HWND, *mut CompositionAttribute) -> i32;
+    // SetWindowCompositionAttribute is an optional User32 export. Use only
+    // the already loaded module, and keep per-pixel transparency if absent.
+    let set = unsafe {
+        let module = GetModuleHandleW(w!("user32.dll"));
+        if module.is_null() {
+            return false;
+        }
+        let Some(address) = GetProcAddress(module, s!("SetWindowCompositionAttribute")) else {
+            return false;
+        };
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetAttribute>(address)
+    };
+    let apply = |state, flags, gradient_color| {
+        let mut policy = AccentPolicy {
+            state,
+            flags,
+            gradient_color,
+            animation_id: 0,
+        };
+        let mut data = CompositionAttribute {
+            attribute: WCA_ACCENT_POLICY,
+            data: (&raw mut policy).cast(),
+            size: size_of::<AccentPolicy>(),
+        };
+        // Both structures live for the duration of this synchronous call.
+        unsafe { set(hwnd, &raw mut data) != 0 }
+    };
+    if !enabled {
+        apply(DISABLED, 0, 0);
         return false;
     }
-    attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-    // Windows 11 22H2+ can supply desktop acrylic behind the entire client.
-    if attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW) {
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        if unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) } >= 0 {
-            return true;
-        }
-        attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
-    }
-    // Older Windows uses the same composition path as winit's transparent
-    // windows. This enables per-pixel alpha, without a native blur effect.
+    // AABBGGRR. A zero alpha disables acrylic on some Windows builds. Leave
+    // the actual tint to the UI so the light lens preserves desktop colour.
+    apply(ACRYLIC, 0, 0x01_F0_F0_F0) || apply(BLUR, 2, 0x01_F0_F0_F0)
+}
+
+// Keep glutin's standard alpha-capable format. WGL_TRANSPARENT_ARB would
+// request colour keying and exclude otherwise compatible Windows drivers.
+fn enable_alpha(hwnd: HWND) -> bool {
     unsafe {
         let region = CreateRectRgn(0, 0, -1, -1);
         if region.is_null() {
@@ -186,5 +223,45 @@ pub(super) fn apply(hwnd: HWND, ctx: &egui::Context, light: bool) -> bool {
         let result = DwmEnableBlurBehindWindow(hwnd, &blur);
         DeleteObject(region);
         result >= 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Surface {
+    Frosted,
+    Clear,
+    Solid,
+}
+
+impl Surface {
+    pub(super) fn clear_color(self, light: bool) -> [f32; 4] {
+        let neutral = egui::Color32::from_gray(if light { 190 } else { 12 });
+        // With alpha but no blur, reduce the contrast of sharp text behind
+        // the window. Only accessibility/driver fallback is fully opaque.
+        match self {
+            Self::Frosted => [0.; 4],
+            Self::Clear => neutral.gamma_multiply_u8(132).to_normalized_gamma_f32(),
+            Self::Solid => neutral.to_normalized_gamma_f32(),
+        }
+    }
+}
+
+pub(super) fn apply(hwnd: HWND, ctx: &egui::Context, light: bool) -> Surface {
+    let animate = animations_enabled();
+    ctx.all_styles_mut(|style| style.animation_time = if animate { 0.16 } else { 0. });
+    attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(!light));
+    attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+    attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    if !allowed() {
+        accent(hwnd, false);
+        return Surface::Solid;
+    }
+    let alpha = enable_alpha(hwnd);
+    if accent(hwnd, true) {
+        Surface::Frosted
+    } else if alpha {
+        Surface::Clear
+    } else {
+        Surface::Solid
     }
 }
