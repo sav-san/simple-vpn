@@ -37,3 +37,8 @@ for text, sources in texts.items():
     print("\n" + "=" * 70)
     print("\n".join(sources))
     print("\n" + text)
+
+# Inter is embedded in the binary for the notification renderer.
+print("\n" + "=" * 70)
+print("Inter — https://github.com/google/fonts/tree/main/ofl/inter")
+print((Path(__file__).parent.parent / "assets/Inter-OFL.txt").read_text(encoding="utf-8"))

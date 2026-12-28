@@ -154,10 +154,7 @@ fn sing_box_failover_and_recovery() {
     assert!(engine.probe_url("VPN", URL) >= 0);
     let loss = next(&V::Null);
     let unavailable = next(&loss["id"]);
-    assert!(unavailable["detail"]
-        .as_str()
-        .unwrap()
-        .contains("Нет интернета"));
+    assert!(unavailable["detail"].as_str().unwrap().contains("Нет сети"));
     let restored = next(&unavailable["id"]);
     assert!(loss["title"].as_str().unwrap().contains("потеряно"));
     assert!(restored["detail"].as_str().unwrap().contains("Node slow"));

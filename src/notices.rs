@@ -6,6 +6,72 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+// The event type travels with its display text. A lost connection and a
+// failed startup, for example, require different artwork in the desktop UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Connected,
+    Lost,
+    Switched,
+    Restored,
+    Retrying,
+    Offline,
+    Excluded,
+    Proxy,
+}
+
+impl Kind {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Connected,
+        Self::Lost,
+        Self::Switched,
+        Self::Restored,
+        Self::Retrying,
+        Self::Offline,
+        Self::Excluded,
+        Self::Proxy,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::Lost => "lost",
+            Self::Switched => "switched",
+            Self::Restored => "restored",
+            Self::Retrying => "retrying",
+            Self::Offline => "offline",
+            Self::Excluded => "excluded",
+            Self::Proxy => "proxy",
+        }
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Connected => "VPN подключён",
+            Self::Lost => "Соединение потеряно",
+            Self::Switched | Self::Restored => "Соединение восстановлено",
+            Self::Retrying | Self::Offline => "VPN не подключён",
+            Self::Excluded => "Автовыбор недоступен",
+            Self::Proxy => "Ошибка прокси",
+        }
+    }
+
+    pub(crate) fn detail(self) -> &'static str {
+        match self {
+            Self::Connected | Self::Switched | Self::Restored => "",
+            Self::Lost => "Идёт восстановление…",
+            Self::Retrying => "Повторим попытку автоматически",
+            Self::Offline => "Нет сети или доступных серверов",
+            Self::Excluded => "Все серверы исключены из автовыбора",
+            Self::Proxy => "Проверьте настройки прокси Windows",
+        }
+    }
+
+    fn notice(self) -> (Self, String) {
+        (self, self.detail().into())
+    }
+}
+
 #[derive(Default)]
 pub struct Inbox {
     state: Mutex<State>,
@@ -15,6 +81,7 @@ pub struct Inbox {
 struct State {
     generation: u64,
     phase: Phase,
+    last_exit: Option<String>,
     events: VecDeque<(Instant, V)>,
 }
 #[derive(Default, PartialEq, Eq)]
@@ -65,6 +132,7 @@ impl Inbox {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
         state.phase = Phase::Idle;
+        state.last_exit = None;
         state.events.clear();
     }
     pub fn begin(self: &Arc<Self>, names: impl Iterator<Item = (String, String)>) -> Session {
@@ -102,37 +170,36 @@ impl Inbox {
     }
 }
 impl Session {
-    fn update(&self, f: impl FnOnce(&mut Phase) -> Option<(&'static str, String)>) {
+    fn update(&self, f: impl FnOnce(&mut State) -> Option<(Kind, String)>) {
         let mut state = self.inbox.state.lock().unwrap();
         if state.generation != self.generation {
             return;
         }
-        if let Some((title, detail)) = f(&mut state.phase) {
+        if let Some((kind, detail)) = f(&mut state) {
             if state.events.len() >= 4 {
                 state.events.pop_front();
             }
             let connected = state.phase == Phase::Online;
-            state.events.push_back((
-                Instant::now(),
-                json!({
-                    "id":Uuid::new_v4().to_string(), "title":title, "detail":detail, "connected":connected
-                }),
-            ));
+            let mut event = json!({
+                "id": Uuid::new_v4().to_string(), "kind": kind.key(),
+                "title": kind.title(), "detail": detail, "connected": connected
+            });
+            if connected {
+                event["serverId"] = json!(state.last_exit);
+            }
+            state.events.push_back((Instant::now(), event));
             self.inbox.ready.notify_all();
         }
     }
     pub fn failed(&self) {
-        self.update(|phase| match *phase {
+        self.update(|state| match state.phase {
             Phase::Online => {
-                *phase = Phase::Recovering;
-                Some(("⚠️ Соединение потеряно", "Идёт восстановление…".into()))
+                state.phase = Phase::Recovering;
+                Some(Kind::Lost.notice())
             }
             Phase::Starting => {
-                *phase = Phase::Waiting;
-                Some((
-                    "⚠️ VPN не подключён",
-                    "Повторим попытку автоматически.".into(),
-                ))
+                state.phase = Phase::Waiting;
+                Some(Kind::Retrying.notice())
             }
             _ => None,
         })
@@ -140,8 +207,8 @@ impl Session {
     /// Report a completed, unsuccessful search once, even across core restarts.
     /// A user changing the last available server's status changes the reason.
     pub fn unavailable(&self, all_blocked: bool) {
-        self.update(|phase| {
-            let recovering = match *phase {
+        self.update(|state| {
+            let recovering = match state.phase {
                 Phase::Online | Phase::Recovering => true,
                 Phase::Starting | Phase::Waiting => false,
                 Phase::Unavailable {
@@ -150,39 +217,42 @@ impl Session {
                 } if previous != all_blocked => recovering,
                 _ => return None,
             };
-            *phase = Phase::Unavailable {
+            state.phase = Phase::Unavailable {
                 recovering,
                 all_blocked,
             };
             Some(if all_blocked {
-                (
-                    "⚠️ Автовыбор недоступен",
-                    "Все серверы исключены из автовыбора.".into(),
-                )
+                Kind::Excluded.notice()
             } else {
-                (
-                    "⚠️ VPN не подключён",
-                    "Нет интернета или доступных VPN-серверов.".into(),
-                )
+                Kind::Offline.notice()
             })
         })
     }
     pub fn connected(&self, id: &str, ping: impl Into<Option<i64>>) {
         let ping = ping.into();
-        self.update(|phase| {
-            let title = match *phase {
+        self.update(|state| {
+            let kind = match state.phase {
                 Phase::Recovering
                 | Phase::Unavailable {
                     recovering: true, ..
-                } => "✅ Соединение восстановлено",
+                } => {
+                    // A successful repeat probe can yield a fresh ping even
+                    // when the original exit recovered without a switch.
+                    if state.last_exit.as_deref() == Some(id) {
+                        Kind::Restored
+                    } else {
+                        Kind::Switched
+                    }
+                }
                 Phase::Starting
                 | Phase::Waiting
                 | Phase::Unavailable {
                     recovering: false, ..
-                } => "✅ VPN подключён",
+                } => Kind::Connected,
                 _ => return None,
             };
-            *phase = Phase::Online;
+            state.phase = Phase::Online;
+            state.last_exit = Some(id.to_owned());
             let name = self
                 .names
                 .get(id)
@@ -190,17 +260,36 @@ impl Session {
                 .unwrap_or_else(|| "Сервер".into());
             let detail = match ping {
                 Some(ms) => format!("{name}  ·  Пинг {ms} мс"),
-                None => format!("{name}  ·  Сервер не менялся"),
+                None if kind == Kind::Restored => format!("{name}  ·  Сервер не менялся"),
+                None => name,
             };
-            Some((title, detail))
+            Some((kind, detail))
         })
     }
-    pub fn manual(&self) {
-        self.update(|phase| {
-            *phase = Phase::Online;
+    pub fn manual(&self, id: &str) {
+        self.update(|state| {
+            state.phase = Phase::Online;
+            state.last_exit = Some(id.to_owned());
             None
         });
     }
+}
+
+// By the time the desktop can display a successful connection the tunnel
+// may have stopped or changed exits. Never label the wrong server as active.
+fn popup_data<'a>(event: &'a V, state: Option<&V>) -> Option<(Kind, &'a str)> {
+    let kind = Kind::ALL.into_iter().find(|k| event["kind"] == k.key())?;
+    if event["connected"] == true {
+        let v = state?;
+        if v["activeId"].is_null() || v["activeId"] != event["serverId"] || v["phase"] == "offline"
+        {
+            return None;
+        }
+        if v["proxyError"].is_string() {
+            return Some((Kind::Proxy, Kind::Proxy.detail()));
+        }
+    }
+    Some((kind, event["detail"].as_str()?))
 }
 
 #[cfg(windows)]
@@ -210,33 +299,25 @@ pub fn listen() {
     loop {
         match crate::channel::request(&endpoint, "notices", ack.clone()) {
             Ok(event) if event.is_null() => {}
-            Ok(mut event) => {
+            Ok(event) => {
                 // The service can select an exit before the interactive
                 // worker has applied and verified the Windows proxy.
-                if event["connected"] == true {
+                let state = if event["connected"] == true {
                     match crate::channel::request(&endpoint, "state", V::Null) {
-                        Ok(v) if v["proxyPending"] != true => {
-                            if let Some(message) = v["proxyError"].as_str() {
-                                event["title"] = json!("⚠️ Ошибка прокси");
-                                event["detail"] = json!(message);
-                            } else if v["activeId"].is_null() || v["phase"] == "offline" {
-                                ack = event["id"].clone();
-                                continue;
-                            }
-                        }
+                        Ok(v) if v["proxyPending"] != true => Some(v),
                         _ => {
                             std::thread::sleep(Duration::from_millis(400));
                             continue;
                         }
                     }
-                }
-                if let (Some(id), Some(title), Some(detail)) = (
-                    event["id"].as_str(),
-                    event["title"].as_str(),
-                    event["detail"].as_str(),
-                ) {
+                } else {
+                    None
+                };
+                if let Some(id) = event["id"].as_str() {
                     if ack != id {
-                        crate::popup::show(title, detail);
+                        if let Some((kind, detail)) = popup_data(&event, state.as_ref()) {
+                            crate::popup::show(kind, detail);
+                        }
                     }
                     ack = json!(id);
                 }
@@ -250,12 +331,103 @@ pub fn listen() {
 mod tests {
     use super::*;
     #[test]
+    fn notice_kinds_match_real_exits_and_survive_restarts() {
+        let inbox = Arc::new(Inbox::default());
+        let start = || {
+            inbox.begin(
+                [
+                    ("a".into(), "🇸🇪 Sweden".into()),
+                    ("b".into(), "🇱🇻 Latvia".into()),
+                ]
+                .into_iter(),
+            )
+        };
+        let first = start();
+        first.connected("a", 167);
+        let connected = inbox.next(&V::Null, Duration::ZERO);
+        assert_eq!(connected["kind"], "connected");
+        assert_eq!(connected["detail"], "Sweden  ·  Пинг 167 мс");
+        assert!(inbox.next(&connected["id"], Duration::ZERO).is_null());
+        first.failed();
+        let loss = inbox.next(&V::Null, Duration::ZERO);
+        assert_eq!(
+            popup_data(&loss, None),
+            Some((Kind::Lost, "Идёт восстановление…"))
+        );
+        let restarted = start();
+        restarted.connected("b", 35);
+        let switched = inbox.next(&loss["id"], Duration::ZERO);
+        assert_eq!(switched["kind"], "switched");
+        assert_eq!(switched["detail"], "Latvia  ·  Пинг 35 мс");
+        assert!(inbox.next(&switched["id"], Duration::ZERO).is_null());
+        restarted.manual("a");
+        for (ping, detail) in [
+            (None, "Sweden  ·  Сервер не менялся"),
+            (Some(12), "Sweden  ·  Пинг 12 мс"),
+        ] {
+            restarted.failed();
+            let loss = inbox.next(&V::Null, Duration::ZERO);
+            restarted.connected("a", ping);
+            let restored = inbox.next(&loss["id"], Duration::ZERO);
+            assert_eq!(restored["kind"], "restored");
+            assert_eq!(restored["detail"], detail);
+            assert_eq!(restored["title"], switched["title"]);
+            assert!(inbox.next(&restored["id"], Duration::ZERO).is_null());
+        }
+    }
+
+    #[test]
+    fn validate_success_against_current_server_and_proxy() {
+        let inbox = Arc::new(Inbox::default());
+        let s = inbox.begin([("a".into(), "Sweden".into())].into_iter());
+        s.connected("a", 167);
+        let event = inbox.next(&V::Null, Duration::ZERO);
+        let mut state = json!({"activeId":"a","phase":"online"});
+        assert_eq!(
+            popup_data(&event, Some(&state)),
+            Some((Kind::Connected, "Sweden  ·  Пинг 167 мс"))
+        );
+        state["proxyError"] = json!("long error message");
+        assert_eq!(
+            popup_data(&event, Some(&state)),
+            Some((Kind::Proxy, "Проверьте настройки прокси Windows"))
+        );
+        state["activeId"] = json!("b");
+        assert!(popup_data(&event, Some(&state)).is_none());
+        state["activeId"] = json!("a");
+        state["phase"] = json!("offline");
+        assert!(popup_data(&event, Some(&state)).is_none());
+        assert!(popup_data(&event, None).is_none());
+    }
+
+    #[test]
+    fn non_connection_events_have_distinct_kinds() {
+        let inbox = Arc::new(Inbox::default());
+        let s = inbox.begin(std::iter::empty());
+        s.failed();
+        s.unavailable(false);
+        s.unavailable(true);
+        let mut ack = V::Null;
+        for (kind, detail) in [
+            (Kind::Retrying, "Повторим попытку автоматически"),
+            (Kind::Offline, "Нет сети или доступных серверов"),
+            (Kind::Excluded, "Все серверы исключены из автовыбора"),
+        ] {
+            let event = inbox.next(&ack, Duration::ZERO);
+            assert_eq!(event["title"], kind.title());
+            assert_eq!(popup_data(&event, None), Some((kind, detail)));
+            ack = event["id"].clone();
+        }
+        assert!(inbox.next(&ack, Duration::ZERO).is_null());
+    }
+
+    #[test]
     fn exhausted_search_alerts_once_and_preserves_startup_or_recovery() {
         for recovering in [false, true] {
             let inbox = Arc::new(Inbox::default());
             let s = inbox.begin(std::iter::empty());
             if recovering {
-                s.manual();
+                s.manual("n");
                 s.failed();
                 let lost = inbox.next(&V::Null, Duration::ZERO);
                 assert!(lost["title"].as_str().unwrap().contains("потеряно"));
@@ -268,7 +440,7 @@ mod tests {
             retry.unavailable(false);
             let none = inbox.next(&V::Null, Duration::ZERO);
             assert_eq!(none["connected"], false);
-            assert!(none["detail"].as_str().unwrap().contains("Нет интернета"));
+            assert_eq!(none["kind"], "offline");
             assert!(inbox.next(&none["id"], Duration::ZERO).is_null());
             retry.connected("a", 19);
             let ok = inbox.next(&V::Null, Duration::ZERO);
@@ -276,9 +448,9 @@ mod tests {
             assert_eq!(
                 ok["title"],
                 if recovering {
-                    "✅ Соединение восстановлено"
+                    "Соединение восстановлено"
                 } else {
-                    "✅ VPN подключён"
+                    "VPN подключён"
                 }
             );
             assert!(inbox.next(&ok["id"], Duration::ZERO).is_null());
@@ -297,7 +469,7 @@ mod tests {
         assert!(inbox.next(&blocked["id"], Duration::ZERO).is_null());
         s.unavailable(false);
         let none = inbox.next(&V::Null, Duration::ZERO);
-        assert!(none["detail"].as_str().unwrap().contains("Нет интернета"));
+        assert_eq!(none["kind"], "offline");
         inbox.reset();
         s.unavailable(true);
         assert!(inbox.next(&V::Null, Duration::ZERO).is_null());
@@ -308,7 +480,7 @@ mod tests {
         let inbox = Arc::new(Inbox::default());
         let start = || inbox.begin([("n".into(), "🇱🇻 Latvia".into())].into_iter());
         let s = start();
-        s.manual();
+        s.manual("n");
         assert_eq!(inbox.next(&V::Null, Duration::ZERO), V::Null);
         s.failed();
         let event = inbox.next(&V::Null, Duration::ZERO);

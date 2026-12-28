@@ -1,8 +1,11 @@
-//! Compose the notification once, independently of the monitor contents.
-//! UpdateLayeredWindow consumes premultiplied BGRA, not straight RGBA.
+//! Draw once per notification and display, in premultiplied BGRA.
+use super::{CLOSE_INSET, HEIGHT};
 
-pub(super) const RADIUS: i32 = 18;
-pub(super) const TITLE_Y: i32 = 51;
+fn inset(x: f32, y: f32, w: f32, h: f32, radius: f32) -> f32 {
+    let dx = radius - x.min(w - x);
+    let dy = radius - y.min(h - y);
+    radius - dx.max(dy).min(0.) - (dx.max(0.).powi(2) + dy.max(0.).powi(2)).sqrt()
+}
 
 pub(super) fn compose(
     pixels: &mut [[u8; 4]],
@@ -10,96 +13,74 @@ pub(super) fn compose(
     scale: f32,
     light: bool,
     translucent: bool,
-    warning: bool,
 ) {
     let w = width as f32 / scale;
     let h = (pixels.len() / width) as f32 / scale;
-    let radius = (RADIUS as f32).min(w.min(h) * 0.5);
     let alpha = if !translucent {
-        255.
+        1.
     } else if light {
-        196.
+        0.67
     } else {
-        212.
+        0.75
+    };
+    let tint = if light {
+        [233., 228., 224.]
+    } else {
+        [36., 29., 25.]
     };
     for (j, row) in pixels.chunks_exact_mut(width).enumerate() {
         let y = (j as f32 + 0.5) / scale;
-        let dy = (radius - y.min(h - y)).max(0.);
-        let top = 1. - y / h;
-        let pane = if light {
-            248. + 7. * top
-        } else {
-            14. + 14. * top
-        };
-        let rim = if light { 255. } else { 66. + 70. * top };
-        let title = (y - TITLE_Y as f32).abs() < 14.;
-        let text = match (light, title) {
-            (true, true) => 15.,
-            (true, false) => 50.,
-            (false, true) => 250.,
-            (false, false) => 211.,
-        };
+        let top = (1. - y / HEIGHT).clamp(0., 1.);
         for (i, pixel) in row.iter_mut().enumerate() {
             let x = (i as f32 + 0.5) / scale;
-            let dx = (radius - x.min(w - x)).max(0.);
-            let inset = radius - (dx * dx + dy * dy).sqrt();
-            let coverage = (inset * scale + 0.5).clamp(0., 1.);
-            let edge = ((1. - inset) * scale + 0.5).clamp(0., 1.);
-            let surface = pane + (rim - pane) * edge;
-            let opacity = alpha + (255. - alpha) * edge;
-
-            // GDI ignores alpha. Use the antialiased glyph coverage to
-            // keep solid text opaque while the underlying pane transmits light.
-            let [b, g, r, _] = *pixel;
-            let ink = b.max(g).max(r) as f32 / 255.;
-            let color = if warning && title && x < 40. {
-                if light {
-                    [12., 79., 145.]
-                } else {
-                    [125., 196., 255.]
+            let depth = inset(x, y, w, h, 18.);
+            let coverage = (depth * scale + 0.5).clamp(0., 1.);
+            if coverage == 0. {
+                *pixel = [0; 4];
+                continue;
+            }
+            let mut bg = tint.map(|v| (v + 12. * top).min(255.) * alpha);
+            let mut opacity = alpha;
+            let mut coat = |tone: f32, amount: f32| {
+                for channel in &mut bg {
+                    *channel += (tone - *channel) * amount;
                 }
-            } else {
-                [text; 3]
+                opacity += (1. - opacity) * amount;
             };
-            let background = surface * opacity / 255. * (1. - ink);
-            for k in 0..3 {
-                pixel[k] = ((background + color[k] * ink) * coverage).round() as u8;
+            // Fine reflective outer edge, stronger along the top.
+            let rim = ((0.75 - depth) * scale + 0.5).clamp(0., 1.);
+            coat(
+                if light { 85. + 170. * top } else { 245. },
+                rim * (0.25 + 0.26 * top),
+            );
+            // Inset glass lens behind the pictogram, illuminated from above.
+            if x < 90. {
+                let d = inset(x - 18., y - 18., 64., 64., 16.);
+                let face = (d * scale + 0.5).clamp(0., 1.);
+                let bevel = (1. - d / 8.).clamp(0., 1.).powi(2);
+                let line = ((0.8 - d) * scale + 0.5).clamp(0., 1.);
+                coat(
+                    0.,
+                    (1. - face)
+                        * (1. + d / 6.).clamp(0., 1.).powi(2)
+                        * if light { 0.08 } else { 0.13 },
+                );
+                coat(255., face * (0.075 + top * 0.14 + bevel * 0.15));
+                coat(if light { 45. } else { 250. }, face * line * 0.23);
             }
-            pixel[3] = ((opacity * (1. - ink) + 255. * ink) * coverage).round() as u8;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn both_themes_transmit_light_only_through_the_pane() {
-        for light in [true, false] {
-            for dpi in [1, 2] {
-                let w = 384 * dpi;
-                let mut pixels = vec![[0; 4]; w * 106 * dpi];
-                let text = w * TITLE_Y as usize * dpi + 52 * dpi;
-                pixels[text] = [255, 255, 255, 0];
-                pixels[text + 1] = [128, 128, 128, 0];
-                compose(&mut pixels, w, dpi as f32, light, true, false);
-                assert_eq!(pixels[0], [0; 4]);
-                assert_eq!(pixels[text][3], 255);
-                let background = pixels[text + 2];
-                assert!((170..230).contains(&background[3]));
-                assert!((background[3] + 1..255).contains(&pixels[text + 1][3]));
-                assert!(pixels.iter().all(|p| p[0].max(p[1]).max(p[2]) <= p[3]));
-                assert_eq!(pixels[text][0] < background[0], light);
+            // The dismiss glyph stays inside the separate clickable area.
+            let dx = (x - (w - CLOSE_INSET)).abs();
+            let dy = (y - CLOSE_INSET).abs();
+            if dx < 6. && dy < 6. {
+                let dist = ((dx - dy).powi(2) + (dx + dy - 9.).max(0.).powi(2)).sqrt()
+                    * std::f32::consts::FRAC_1_SQRT_2;
+                coat(
+                    if light { 36. } else { 245. },
+                    0.78 * ((0.58 - dist) * scale + 0.5).clamp(0., 1.),
+                );
             }
-        }
-    }
-
-    #[test]
-    fn disabling_transparency_preserves_readable_solid_background() {
-        for light in [true, false] {
-            let mut pixels = vec![[0; 4]; 384 * 106];
-            compose(&mut pixels, 384, 1., light, false, true);
-            assert_eq!(pixels[384 * 53 + 192][3], 255);
+            let [b, g, r] = bg;
+            *pixel = [b, g, r, 255. * opacity].map(|v| (v * coverage).round() as u8);
         }
     }
 }

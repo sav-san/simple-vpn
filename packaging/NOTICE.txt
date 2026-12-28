@@ -1,4 +1,4 @@
-SimpleVPN 0.3.2 - Windows x64 test build
+SimpleVPN 0.3.3 - Windows x64 test build
 The application code is licensed under GNU GPL v3. See COPYING.txt.
 The unmodified sing-box 1.13.21 release is an independent executable distributed
 with its upstream license in agent/core and source archive in agent/.
@@ -10,6 +10,10 @@ under the Mozilla Public License 2.0. The license and corresponding source
 are in agent/core/Xray-LICENSE.txt and agent/core/Xray-v26.12.22-source.tar.gz.
 https://github.com/XTLS/Xray-core/releases/tag/v26.12.22
 https://github.com/XTLS/Xray-core/tree/v26.12.22
+
+The Inter typeface is embedded under the SIL Open Font License 1.1.
+Copyright 2020 The Inter Project Authors. See ThirdParty.txt.
+https://github.com/google/fonts/tree/main/ofl/inter
 
 For country data and flags, see flag-icons-LICENSE and i18n-iso-countries-LICENSE.
 The Rust application uses third-party libraries listed in Cargo.lock. See ThirdParty.txt.

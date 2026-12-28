@@ -551,7 +551,7 @@ impl Monitor {
             if let Some(delay) = auto_ping {
                 notices.connected(id, delay);
             } else {
-                notices.manual();
+                notices.manual(id);
             }
         }
         true
