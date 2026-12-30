@@ -223,6 +223,11 @@ impl Service {
         wanted: bool,
     ) -> R<()> {
         let old = &cfg["groups"][pos];
+        if (fresh["deviceRequired"] == true || fresh["notes"].as_u64().unwrap_or_default() > 0)
+            && list(&fresh["servers"]).len() < list(&old["servers"]).len()
+        {
+            return Err("Провайдер прислал сокращённый список со служебным сообщением. Прежние серверы сохранены.".into());
+        }
         let id = text(&old["id"]).to_owned();
         let changed = routing_changed(old, &fresh);
         let mut selected = refreshed_selection(old, &fresh, &cfg["selectedId"]);
@@ -256,6 +261,26 @@ mod tests {
         let svc = Service::load(root.clone()).unwrap();
         test(&svc, &root);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_update_does_not_remove_saved_exits() {
+        with_profile(|svc, _| {
+            let mut cfg = svc.inner.lock().unwrap().cfg.clone();
+            let mut partial = cfg["groups"][0].clone();
+            let other = cfg["groups"][1]["servers"][0].clone();
+            cfg["groups"][0]["servers"]
+                .as_array_mut()
+                .unwrap()
+                .push(other);
+            partial["notes"] = json!(2);
+            let before = fs::read(&svc.file).unwrap();
+            assert!(svc
+                .apply_refresh(cfg, 0, partial, false)
+                .unwrap_err()
+                .contains("сокращённый"));
+            assert_eq!(before, fs::read(&svc.file).unwrap());
+        });
     }
 
     fn unexpected(_: &str, _: &V) -> R<V> {

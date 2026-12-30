@@ -81,7 +81,10 @@ fn public(cfg: &V) -> V {
             json!({
                 "id":g["id"], "title":g["title"], "remote":!text(&g["url"]).is_empty(),
                 "updated":g["updated"], "usage":g["usage"], "skipped":g["skipped"],
-                "extracted":g["extracted"], "servers":items
+                "extracted":g["extracted"], "notes": g["notes"], "servers":items,
+                "deviceLimitActive":g["deviceLimitActive"]==true, "received":g["received"],
+                "deviceAvailable":profiles::device::supported(text(&g["url"])),
+                "deviceEnabled":g["deviceEnabled"]==true, "deviceRequired":g["deviceRequired"]==true
             })
         })
         .collect();
@@ -147,7 +150,7 @@ fn group(input: &str, old: &V) -> R<V> {
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
     let mut g = if remote {
-        profiles::fetch(input)?
+        profiles::fetch(input, old["deviceEnabled"] == true)?
     } else {
         profiles::parse(input)?
     };
@@ -202,6 +205,9 @@ fn group(input: &str, old: &V) -> R<V> {
             .unwrap_or("Мои серверы".into()));
     }
     g["url"] = json!(if remote { input } else { "" });
+    if remote && old["deviceEnabled"] == true {
+        g["deviceEnabled"] = json!(true);
+    }
     Ok(g)
 }
 struct Live {
@@ -432,7 +438,16 @@ impl Service {
             return Err("Неизвестный формат настроек.".into());
         }
         Connection::read(&cfg)?;
-        profiles::normalize_saved_uuids(cfg["groups"].as_array_mut().unwrap());
+        let groups = cfg["groups"].as_array_mut().unwrap();
+        profiles::normalize_saved_uuids(groups);
+        profiles::remove_saved_notices(groups);
+        if cfg["selectedId"].is_string() && !servers(&cfg).any(|s| s["id"] == cfg["selectedId"]) {
+            let first = servers(&cfg)
+                .next()
+                .map(|s| s["id"].clone())
+                .unwrap_or_default();
+            cfg["selectedId"] = first;
+        }
         // Keep the least frequent schedule on upgrade. Persist it with the
         // next ordinary settings change, never during installer validation.
         if cfg["refreshHours"] == 24 {
@@ -884,6 +899,16 @@ impl Service {
         if cmd == "killSwitch" {
             return self.set_protection(data.as_bool().ok_or("Неверное состояние Kill Switch.")?);
         }
+        // Unwrap before duplicate detection AND the Kill Switch network gate.
+        let (data, register) = if cmd == "import" && data.is_object() {
+            let input = text(&data["url"]).trim();
+            if data["deviceEnabled"] != true || !profiles::device::supported(input) {
+                return Err("Неверные параметры импорта.".into());
+            }
+            (json!(input), true)
+        } else {
+            (data, false)
+        };
         let (mut cfg, wanted, active, strict) = {
             let i = self.inner.lock().unwrap();
             if !matches!(cmd, "stop" | "prepareUninstall") {
@@ -1070,7 +1095,7 @@ impl Service {
             }
             "import" => {
                 let input = id.trim();
-                let g = group(input, &V::Null)?;
+                let g = group(input, &json!({"deviceEnabled":register}))?;
                 let n = list(&g["servers"]).len();
                 cfg["groups"].as_array_mut().unwrap().push(g);
                 self.commit(cfg, true, wanted || first && auto)?;
@@ -1078,6 +1103,22 @@ impl Service {
                     .lock()
                     .unwrap()
                     .log(&format!("Добавлено серверов · {n}"));
+            }
+            "subscriptionDevice" => {
+                let gid = data["id"].as_str().ok_or("Нет группы.")?;
+                let enabled = data["enabled"].as_bool().ok_or("Неверные параметры.")?;
+                let group = cfg["groups"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|g| g["id"] == gid)
+                    .ok_or("Группа не найдена.")?;
+                if !profiles::device::supported(text(&group["url"])) {
+                    return Err("Провайдер не поддерживается.".into());
+                }
+                group["deviceEnabled"] = json!(enabled);
+                self.commit(cfg, false, false)?;
+                self.inner.lock().unwrap().refresh.clear(gid);
             }
             "delete" | "refresh" => {
                 let gs = cfg["groups"].as_array_mut().unwrap();
@@ -1737,6 +1778,55 @@ mod tests {
         assert_eq!(ids(&cfg).len(), 4);
         assert!(priorities(&cfg).values().all(|p| *p == Priority::Normal));
         assert!(servers(&public(&cfg)).all(|s| s["priority"] == "normal"));
+    }
+
+    #[test]
+    fn device_consent_is_local_and_cannot_bypass_offline_protection() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("private")).unwrap();
+        let mut cfg = empty();
+        let mut g = group("trojan://fake@node.example:443#Node", &V::Null).unwrap();
+        let url = "https://sub.ascella.agency/";
+        g["url"] = json!(url);
+        g["servers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"Приложение не поддерживается","id":"info",
+           "outbound":{"type":"vless","server":"127.0.0.1","server_port":443}}));
+        cfg["selectedId"] = json!("info");
+        cfg["groups"] = json!([g]);
+        channel::atomic(&root.join("private/settings.json"), &cfg).unwrap();
+        let svc = Service::load(root.clone()).unwrap();
+        let initial = svc.command("state", V::Null).unwrap();
+        assert_eq!(initial["groups"][0]["notes"], 1);
+        assert_eq!(initial["groups"][0]["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(initial["groups"][0]["deviceEnabled"], false);
+        assert_eq!(initial["selectedId"], g["servers"][0]["id"]);
+        let state = svc
+            .command("subscriptionDevice", json!({"id":g["id"],"enabled":true}))
+            .unwrap();
+        assert_eq!(state["groups"][0]["deviceEnabled"], true);
+        assert!(!state.to_string().contains("ascella.agency"));
+        svc.inner.lock().unwrap().protection.enabled = true;
+        let err = svc
+            .command(
+                "import",
+                json!({"url":format!("{url}example"),"deviceEnabled":true}),
+            )
+            .unwrap_err();
+        assert!(err.contains("активный VPN"));
+        assert!(svc
+            .command(
+                "import",
+                json!({"url":"https://example.org","deviceEnabled":true})
+            )
+            .is_err());
+        let saved = Service::load(root.clone()).unwrap();
+        assert_eq!(
+            saved.command("state", V::Null).unwrap()["groups"][0]["deviceEnabled"],
+            true
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

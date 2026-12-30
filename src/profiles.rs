@@ -13,6 +13,27 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use url::{form_urlencoded, Host, Url};
 
+pub(crate) mod device;
+mod notices;
+mod xhttp_extra;
+
+pub(crate) fn remove_saved_notices(groups: &mut [Value]) {
+    for group in groups {
+        let remote = group["url"].as_str().is_some_and(|s| !s.is_empty());
+        if let Some(items) = group.get_mut("servers").and_then(Value::as_array_mut) {
+            let before = items.len();
+            items.retain(|s| !notices::saved(s, remote));
+            let removed = before - items.len();
+            if removed > 0 {
+                group["notes"] = json!(group["notes"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .saturating_add(removed as u64));
+            }
+        }
+    }
+}
+
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINK: usize = 16384;
 const MAX_SERVERS: usize = 256;
@@ -165,14 +186,26 @@ pub(crate) fn grpc_authority(value: &str) -> Option<&str> {
     check_authority(value)
 }
 
-pub(crate) fn xhttp(path: &str, authority: &str, mode: &str) -> Option<Value> {
+pub(crate) fn xhttp(
+    path: &str,
+    authority: &str,
+    mode: &str,
+    extra: Option<&Value>,
+) -> Option<Value> {
     if !matches!(mode, "auto" | "packet-up" | "stream-up" | "stream-one") {
         return None;
     }
     if !authority.is_empty() {
         check_authority(authority)?;
     }
-    Some(json!({"path":origin_path(path)?,"host":authority,"mode":mode}))
+    let mut settings = json!({"path":origin_path(path)?,"host":authority,"mode":mode});
+    if let Some(extra) = extra {
+        let safe = xhttp_extra::validate(extra, mode)?;
+        if !safe.as_object()?.is_empty() {
+            settings["extra"] = safe;
+        }
+    }
+    Some(settings)
 }
 
 pub(crate) fn fingerprint(fp: &str) -> Option<&str> {
@@ -309,13 +342,15 @@ fn configure(out: &mut Value, q: &Params, mode: &str) -> Option<()> {
     let authority = field(param(q, &["host"], ""))?;
     out["transport"] = match kind {
         "xhttp" | "splithttp" if out["type"] == "vless" && matches!(mode, "reality" | "tls") => {
-            // Only the basic single-origin XHTTP form is supported. Never
-            // silently discard or pass through nested download transports.
-            if !matches!(param(q, &["extra"], ""), "" | "{}") || q.contains_key("downloadSettings")
-            {
+            if q.contains_key("downloadSettings") {
                 return None;
             }
-            let mut t = xhttp(path, authority, param(q, &["mode"], "auto"))?;
+            let extra: Option<Value> = match param(q, &["extra"], "") {
+                "" => None,
+                raw if raw.len() <= MAX_LINK => Some(serde_json::from_str(raw).ok()?),
+                _ => return None,
+            };
+            let mut t = xhttp(path, authority, param(q, &["mode"], "auto"), extra.as_ref())?;
             t["type"] = json!("xhttp");
             t
         }
@@ -531,7 +566,12 @@ fn link(line: &str) -> Option<Value> {
     if url.username().is_empty() || !matches!(url.path(), "" | "/") {
         return None;
     }
-    let q: Params = url.query_pairs().into_owned().collect();
+    let mut q = Params::new();
+    for (key, value) in url.query_pairs().into_owned() {
+        if q.insert(key, value).is_some() {
+            return None;
+        }
+    }
     let port = url
         .port()
         .unwrap_or(if kind == "hysteria2" { 443 } else { 0 });
@@ -577,7 +617,134 @@ fn one(array: &Value) -> Option<&Value> {
     Some(single)
 }
 
-// Extract just one unchained VLESS target. Discard external routes, DNS, listeners,
+// Xray's Hysteria 2 client syntax has two version fields. Translate only
+// equivalent sing-box options. Never import masquerade, files or extra peers.
+fn hysteria_json(p: &Value) -> Option<Value> {
+    let dst = &p["settings"];
+    only(dst, &["version", "address", "port"])?;
+    let stream = &p["streamSettings"];
+    only(
+        stream,
+        &[
+            "network",
+            "security",
+            "tlsSettings",
+            "hysteriaSettings",
+            "finalmask",
+        ],
+    )?;
+    // sing-box manages its own QUIC timings and congestion. Recognize only
+    // performance hints, never packet transforms or additional transports.
+    if let Some(mask) = stream.get("finalmask") {
+        only(mask, &["quicParams"])?;
+        for (k, v) in mask["quicParams"].as_object()? {
+            match k.as_str() {
+                "debug" if v == false => (),
+                "congestion" if matches!(v.as_str()?, "bbr" | "reno" | "brutal") => (),
+                "bbrProfile"
+                    if matches!(v.as_str()?, "conservative" | "standard" | "aggressive") =>
+                {
+                    ()
+                }
+                "maxIdleTimeout" if (4..=120).contains(&v.as_u64()?) => (),
+                "keepAlivePeriod" if (2..=60).contains(&v.as_u64()?) => (),
+                _ => return None,
+            }
+        }
+    }
+    let hy = &stream["hysteriaSettings"];
+    only(hy, &["version", "auth"])?;
+    if dst["version"] != 2
+        || hy["version"] != 2
+        || stream["network"] != "hysteria"
+        || stream["security"] != "tls"
+    {
+        return None;
+    }
+    let auth = field(hy["auth"].as_str()?)?;
+    if auth.is_empty() || auth.len() > MAX_LINK {
+        return None;
+    }
+    let mut out = endpoint(
+        "hysteria2",
+        dst["address"].as_str()?,
+        as_number(&dst["port"])?,
+    )?;
+    out["password"] = json!(auth);
+    let mut q = Params::new();
+    if let Some(tls) = stream.get("tlsSettings") {
+        only(
+            tls,
+            &[
+                "serverName",
+                "allowInsecure",
+                "alpn",
+                "enableSessionResumption",
+                "fingerprint",
+            ],
+        )?;
+        if tls
+            .get("enableSessionResumption")
+            .is_some_and(|v| v != false)
+        {
+            return None;
+        }
+        // Browser ClientHello fingerprints are TCP hints, not QUIC options.
+        if let Some(fp) = tls.get("fingerprint") {
+            fingerprint(fp.as_str()?)?;
+        }
+        q = copy_params(
+            tls,
+            &[("serverName", "sni"), ("allowInsecure", "allowInsecure")],
+        )?;
+        if let Some(alpn) = tls.get("alpn") {
+            if alpn != &json!([]) && alpn != &json!(["h3"]) {
+                return None;
+            }
+            if alpn == &json!(["h3"]) {
+                q.insert("alpn".into(), "h3".into());
+            }
+        }
+    }
+    configure(&mut out, &q, "tls")?;
+    Some(out)
+}
+
+// A provider may ship several alternatives behind a balancer. Only the
+// default outbound can be used, and only if a referenced balancer explicitly
+// includes it via the first selector. Never follow a dialerProxy or a fallback
+// to a direct route. Ordinary ambiguous multi-proxy profiles remain invalid.
+fn balanced_default(profile: &Value) -> Option<&Value> {
+    let outbounds = profile["outbounds"].as_array()?;
+    let primary = outbounds.first()?;
+    let tag = primary["tag"].as_str()?;
+    if tag.is_empty() || outbounds.iter().filter(|o| o["tag"] == tag).count() != 1 {
+        return None;
+    }
+    let routing = &profile["routing"];
+    let mut matched = None;
+    let used: std::collections::HashSet<_> = routing["rules"]
+        .as_array()?
+        .iter()
+        .filter_map(|r| r["balancerTag"].as_str())
+        .collect();
+    if used.len() != 1 || used.contains("") {
+        return None;
+    }
+    for b in routing["balancers"].as_array()? {
+        if !used.contains(b["tag"].as_str()?) {
+            continue;
+        }
+        let selector = b["selector"].as_array()?.first()?.as_str()?;
+        if matched.is_some() || selector.is_empty() || !tag.starts_with(selector) {
+            return None;
+        }
+        matched = Some(primary);
+    }
+    matched
+}
+
+// Extract just one unchained target. Discard external routes, DNS, listeners,
 // logging paths and global settings. Unsupported chaining or TLS options reject
 // the entire record so its security policy cannot silently change.
 fn xray(profile: &Value) -> Option<Value> {
@@ -592,9 +759,10 @@ fn xray(profile: &Value) -> Option<Value> {
         });
         let proxy = candidates.next()?;
         if candidates.next().is_some() {
-            return None;
+            balanced_default(profile)?
+        } else {
+            proxy
         }
-        proxy
     };
     only(
         p,
@@ -607,7 +775,18 @@ fn xray(profile: &Value) -> Option<Value> {
             "mux",
         ],
     )?;
-    if p["protocol"] != "vless" || (!p["mux"].is_null() && p["mux"]["enabled"] != false) {
+    if !p["mux"].is_null() && p["mux"]["enabled"] != false {
+        return None;
+    }
+    let title = profile["remarks"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| p["remarks"].as_str())
+        .unwrap_or("");
+    if p["protocol"] == "hysteria" {
+        return Some(server(title, hysteria_json(p)?));
+    }
+    if p["protocol"] != "vless" {
         return None;
     }
     // Accept the old vnext form in subscriptions and the current flat
@@ -685,9 +864,20 @@ fn xray(profile: &Value) -> Option<Value> {
             let key = format!("{transport}Settings");
             only(stream, &["network", "method", "security", &tls_key, &key])?;
             if let Some(settings) = stream.get(&key) {
-                only(settings, &["path", "host", "mode", "extra"])?;
-                if let Some(extra) = settings.get("extra") {
-                    only(extra, &[])?;
+                // Xray accepts both flattened options and an "extra" object.
+                // Do not mix them: the core would silently drop the outer options.
+                let mut options = settings.as_object()?.clone();
+                for k in ["path", "host", "mode"] {
+                    options.remove(k);
+                }
+                let extra = match options.remove("extra") {
+                    Some(_) if !options.is_empty() => return None,
+                    Some(Value::String(raw)) => serde_json::from_str(&raw).ok()?,
+                    Some(v) => v,
+                    None => Value::Object(options),
+                };
+                if !extra.as_object()?.is_empty() {
+                    q.insert("extra".into(), extra.to_string());
                 }
                 q.extend(copy_params(
                     settings,
@@ -699,6 +889,9 @@ fn xray(profile: &Value) -> Option<Value> {
     }
     let tls = &stream[tls_key.as_str()];
     let mut keys = vec!["serverName", "fingerprint", "alpn", "allowInsecure"];
+    if mode == "tls" && tls["enableSessionResumption"] == false {
+        keys.push("enableSessionResumption");
+    }
     if mode == "reality" {
         keys.extend(["publicKey", "password", "shortId", "spiderX", "show"]);
         if !tls["publicKey"].is_null()
@@ -741,15 +934,14 @@ fn xray(profile: &Value) -> Option<Value> {
     )?;
     vless(&mut out, user["id"].as_str()?, &q, mode)?;
     configure(&mut out, &q, mode)?;
-    let title = profile["remarks"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| p["remarks"].as_str())
-        .unwrap_or("");
+    crate::xray_out::outbound(&out).ok()??;
     Some(server(title, out))
 }
 
 pub fn parse(text: &str) -> Result<Value, String> {
+    parse_body(text, false)
+}
+fn parse_body(text: &str, remote: bool) -> Result<Value, String> {
     if text.len() > MAX_BYTES {
         return Err("Ожидается текстовая подписка размером до 2 МБ.".into());
     }
@@ -764,7 +956,9 @@ pub fn parse(text: &str) -> Result<Value, String> {
     }
     let mut servers = Vec::new();
     let mut skipped = 0usize;
-    if body.starts_with(['{', '[']) {
+    let mut notes = 0usize;
+    let json_format = body.starts_with(['{', '[']);
+    if json_format {
         let data: Value =
             serde_json::from_str(&body).map_err(|_| "Не удалось прочитать JSON подписки.")?;
         let items = match &data {
@@ -775,38 +969,61 @@ pub fn parse(text: &str) -> Result<Value, String> {
             return Err("В подписке слишком много записей.".into());
         }
         for item in items {
+            if notices::json(item, remote) {
+                notes += 1;
+                continue;
+            }
             if servers.len() < MAX_SERVERS {
                 if let Some(server) = xray(item) {
-                    servers.push(server);
+                    if notices::saved(&server, remote) {
+                        notes += 1;
+                    } else {
+                        servers.push(server);
+                    }
                     continue;
                 }
             }
             skipped += 1;
         }
-        if servers.is_empty() {
-            return Err(
-                "В JSON Xray поддерживаются отдельные серверы VLESS TCP и XHTTP с REALITY или TLS."
-                    .into(),
-            );
-        }
-        return Ok(json!({"servers":servers,"skipped":skipped,"extracted":servers.len()}));
-    }
-    for line in body.split(['\r', '\n']).map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if servers.len() < MAX_SERVERS {
-            if let Some(server) = link(line) {
-                servers.push(server);
+    } else {
+        for line in body.split(['\r', '\n']).map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            if notices::uri(line, remote) {
+                notes += 1;
+                continue;
+            }
+            if servers.len() < MAX_SERVERS {
+                if let Some(server) = link(line) {
+                    if notices::saved(&server, remote) {
+                        notes += 1;
+                    } else {
+                        servers.push(server);
+                    }
+                    continue;
+                }
+            }
+            skipped += 1;
         }
-        skipped += 1;
     }
     if servers.is_empty() {
+        if notes > 0 {
+            return Err("Провайдер прислал служебные сообщения без доступных серверов. Проверьте поддержку клиента и лимит устройств.".into());
+        }
+        if json_format {
+            return Err("Нет совместимых профилей Xray. Поддерживаются VLESS TCP и XHTTP с REALITY или TLS, а также Hysteria 2.".into());
+        }
         return Err("Поддерживаемых серверов нет. Нужны ссылки VLESS, VMess, Trojan, Shadowsocks или Hysteria 2, по одной в строке, либо список Base64.".into());
     }
-    Ok(json!({"servers":servers,"skipped":skipped}))
+    let mut group = json!({"servers":servers,"skipped":skipped});
+    if notes > 0 {
+        group["notes"] = json!(notes);
+    }
+    if json_format {
+        group["extracted"] = json!(servers.len());
+    }
+    Ok(group)
 }
 
 // Only permit global unicast addresses, excluding reserved, testing and
@@ -904,12 +1121,22 @@ fn metadata(headers: &HeaderMap) -> (String, Value) {
     (label(&title), usage)
 }
 
-fn download(input: &str, deadline: Instant) -> Option<(String, HeaderMap)> {
+fn download(
+    input: &str,
+    deadline: Instant,
+    device_headers: &HeaderMap,
+) -> Option<(String, HeaderMap)> {
     if input.len() > MAX_LINK {
         return None;
     }
     let mut url = Url::parse(input).ok()?;
+    let origin = url.origin();
     for _ in 0..=3 {
+        // Registration is confined to the original HTTPS origin. Reject a
+        // cross-origin redirect before DNS, even if it would redirect back.
+        if !device_headers.is_empty() && url.origin() != origin {
+            return None;
+        }
         let checked = addresses(&url, deadline)?;
         // Pin precisely the addresses we validated without replacing the hostname
         // used for TLS and SNI. Re-validate every redirect under the same deadline.
@@ -923,6 +1150,7 @@ fn download(input: &str, deadline: Instant) -> Option<(String, HeaderMap)> {
             .ok()?;
         let response = client
             .get(url.clone())
+            .headers(device_headers.clone())
             .header(
                 "User-Agent",
                 concat!("SimpleVPN/", env!("CARGO_PKG_VERSION")),
@@ -930,6 +1158,12 @@ fn download(input: &str, deadline: Instant) -> Option<(String, HeaderMap)> {
             .header("Accept-Encoding", "identity")
             .send()
             .ok()?;
+        if device::limit(response.headers())
+            || (response.status() != 200
+                && device::enabled(response.headers(), "x-hwid-not-supported"))
+        {
+            return Some((String::new(), response.headers().clone()));
+        }
         if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             url = url
                 .join(response.headers().get("location")?.to_str().ok()?)
@@ -962,14 +1196,43 @@ fn download(input: &str, deadline: Instant) -> Option<(String, HeaderMap)> {
     None
 }
 
-pub fn fetch(url: &str) -> Result<Value, String> {
+pub fn fetch(url: &str, register: bool) -> Result<Value, String> {
+    if url.len() > MAX_LINK {
+        return Err("Слишком длинная ссылка.".into());
+    }
+    let parsed = Url::parse(url).map_err(|_| "Проверьте ссылку подписки.")?;
+    let request_headers = device::headers(&parsed, register)
+        .ok_or("Не удалось получить ID этого ПК для провайдера.")?;
     let deadline = Instant::now() + Duration::from_secs(15);
-    let (body,headers)=download(url,deadline).ok_or_else(||{
-        if Instant::now()>=deadline{"Время ожидания подписки истекло."}
-        else{"Не удалось получить подписку. Проверьте публичную HTTPS-ссылку и доступ к сети. Допустимый размер файла до 2 МБ."}
+    let (body, headers) = download(url, deadline, &request_headers).ok_or_else(|| {
+        if Instant::now() >= deadline {
+            "Время ожидания подписки истекло."
+        } else {
+            "Не удалось получить подписку. Проверьте публичную HTTPS-ссылку и доступ к сети. Допустимый размер файла до 2 МБ."
+        }
     })?;
-    let mut group = parse(&body)?;
-    let (name, usage) = metadata(&headers);
+    parse_response(&body, &headers)
+}
+
+fn parse_response(body: &str, headers: &HeaderMap) -> Result<Value, String> {
+    if device::limit(headers) {
+        return Err(
+            "Достигнут лимит устройств. Управление устройствами доступно у провайдера.".into(),
+        );
+    }
+    let missing = device::enabled(headers, "x-hwid-not-supported");
+    let mut group = match parse_body(body, true) {
+        Err(_) if missing => {
+            return Err(
+                "Провайдер требует идентификатор устройства. Проверьте настройки подписки.".into(),
+            )
+        }
+        result => result?,
+    };
+    group["deviceRequired"] = json!(missing);
+    group["deviceLimitActive"] = json!(device::enabled(headers, "x-hwid-active"));
+    group["received"] = json!(group["servers"].as_array().unwrap().len());
+    let (name, usage) = metadata(headers);
     group["title"] = json!(name);
     group["usage"] = usage;
     Ok(group)
@@ -1075,7 +1338,7 @@ mod tests {
               "users":[{"id":ID,"encryption":"none"}]}]});
         assert_eq!(xray(&v).unwrap()["outbound"], out);
         for change in [
-            "&extra=%7B%22headers%22%3A%7B%7D%7D",
+            "&extra=%7B%22headers%22%3A%5B%5D%7D",
             "&host=user@host",
             "&allowInsecure=true",
             "&spx=%2F%3Fc%3D999",
@@ -1096,6 +1359,11 @@ mod tests {
         }
         let mut modified = out;
         modified["transport"]["extra"] = json!({"downloadSettings":{}});
+        assert!(outbound(&modified).is_err());
+        modified["transport"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extra");
         modified["tls"]["certificate_path"] = json!("foreign");
         modified["detour"] = json!("direct");
         let safe = outbound(&modified).unwrap().unwrap();
@@ -1185,6 +1453,133 @@ mod tests {
         assert!(parse(&p.to_string()).is_err());
     }
 
+    fn packet_uri() -> String {
+        let options = json!({
+            "xmux":{"maxConnections":"8-8","hKeepAlivePeriod":30,"hMaxRequestTimes":"300-600","hMaxReusableSecs":"900-1800"},
+            "headers":{"Pragma":"no-cache","Cache-Control":"no-cache"},
+            "noGRPCHeader":true,"sessionIDPlacement":"query","sessionIDKey":"session",
+            "seqPlacement":"query","seqKey":"sequence","uplinkChunkSize":2048,
+            "uplinkDataPlacement":"header","uplinkDataKey":"X-Payload","uplinkHTTPMethod":"GET",
+            "scMaxEachPostBytes":2048,"scMaxBufferedPosts":200,"scMinPostsIntervalMs":"1-2","serverMaxHeaderBytes":65536});
+        let mut u=Url::parse(&format!("{}?security=tls&type=xhttp&mode=packet-up&path=%2Fapp&host=edge.example&sni=example.org&fp=firefox&alpn=h2,http%2F1.1",vless_link())).unwrap();
+        u.query_pairs_mut()
+            .append_pair("extra", &options.to_string());
+        u.to_string()
+    }
+
+    fn hy_json() -> Value {
+        json!({"tag":"secondary","protocol":"hysteria","settings":{"version":2,"address":"hy.example","port":443},
+          "streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"version":2,"auth":"test"},
+            "tlsSettings":{"serverName":"hy.example","enableSessionResumption":false,"fingerprint":"firefox","alpn":["h3"]},
+            "finalmask":{"quicParams":{"debug":false,"congestion":"brutal","keepAlivePeriod":60}}}})
+    }
+
+    #[test]
+    fn twenty_nodes_from_base64_and_xray_including_balanced_profiles() {
+        let mut links = vec![];
+        let mut profiles = vec![];
+        for i in 0..17 {
+            let uri = reality().replace("example.org", &format!("node{i}.example.org"));
+            let mut primary = outbound(&link(&uri).unwrap()["outbound"]).unwrap().unwrap();
+            primary["tag"] = json!("first");
+            let mut chain = primary.clone();
+            chain["tag"] = json!("chained");
+            chain["streamSettings"]["sockopt"] = json!({"dialerProxy":"secondary"});
+            profiles.push(if i==16 {primary} else {json!({
+                "outbounds":[primary,hy_json(),chain,{"protocol":"freedom"}],
+                "routing":{"rules":[{"balancerTag":"bal"}],"balancers":[{"tag":"bal","selector":["first","secondary","chained"]}]}
+            })});
+            links.push(uri);
+        }
+        for i in 0..2 {
+            links.push(format!(
+                "hy2://test@hy{i}.example:443?sni=hy.example&alpn=h3"
+            ));
+            let mut h = hy_json();
+            h["settings"]["address"] = json!(format!("hy{i}.example"));
+            profiles.push(h);
+        }
+        links.push(packet_uri());
+        let mut packet = outbound(&link(&packet_uri()).unwrap()["outbound"])
+            .unwrap()
+            .unwrap();
+        packet["streamSettings"]["tlsSettings"]["enableSessionResumption"] = json!(false);
+        profiles.push(packet.clone());
+        let a = parse_response(&STANDARD.encode(links.join("\n")), &HeaderMap::new()).unwrap();
+        let b = parse_response(&json!(profiles).to_string(), &HeaderMap::new()).unwrap();
+        assert_eq!(a["servers"].as_array().unwrap().len(), 20);
+        assert_eq!(b["extracted"], 20);
+        for i in 0..20 {
+            assert_eq!(a["servers"][i]["outbound"], b["servers"][i]["outbound"]);
+        }
+        let extra = packet["streamSettings"]["xhttpSettings"]["extra"].clone();
+        assert_eq!(extra["uplinkHTTPMethod"], "GET");
+        assert_eq!(extra["xmux"]["maxConnections"], "8-8");
+        let mut flat = packet.clone();
+        let settings = flat["streamSettings"]["xhttpSettings"]
+            .as_object_mut()
+            .unwrap();
+        settings.remove("extra");
+        settings.extend(extra.as_object().unwrap().clone());
+        assert_eq!(xray(&flat), xray(&packet));
+        for change in [
+            json!({"sockopt":{}}),
+            json!({"downloadSettings":{"address":"other.example"}}),
+            json!({"headers":{"Host":"other.example"}}),
+        ] {
+            packet["streamSettings"]["xhttpSettings"]["extra"] = change;
+            assert!(xray(&packet).is_none());
+        }
+        let mut chain = profiles[0].clone();
+        chain["outbounds"][0]["streamSettings"]["sockopt"] = json!({"dialerProxy":"secondary"});
+        assert!(xray(&chain).is_none());
+        let mut ambiguous = profiles[0].clone();
+        ambiguous["routing"]["balancers"][0]["selector"] = json!(["secondary"]);
+        assert!(xray(&ambiguous).is_none());
+        let mut bad = hy_json();
+        bad["streamSettings"]["tlsSettings"]["allowInsecure"] = json!(true);
+        assert!(xray(&bad).is_none());
+        let mut bad = hy_json();
+        bad["streamSettings"]["hysteriaSettings"]["masquerade"] = json!({"type":"file"});
+        assert!(xray(&bad).is_none());
+    }
+
+    #[test]
+    fn notices_never_reach_the_server_list_or_replace_it_with_empty_data() {
+        let real = [
+            "trojan://fake@a.example:443",
+            "trojan://fake@b.example:443",
+            "trojan://fake@c.example:443",
+        ];
+        let info = [
+            "trojan://fake@a.example:443#Скачайте%20актуальный%20клиент",
+            "trojan://fake@b.example:443#Приложение%20не%20поддерживается",
+            "trojan://fake@127.0.0.1:443#Help",
+        ];
+        let mut headers = HeaderMap::new();
+        let body = STANDARD.encode([real.join("\n"), info.join("\n")].join("\n"));
+        let g = parse_response(&body, &headers).unwrap();
+        assert_eq!(g["servers"].as_array().unwrap().len(), 3);
+        assert_eq!(g["notes"], 3);
+        assert_eq!(g["skipped"], 0);
+        let err = parse_response(&info.join("\n"), &headers).unwrap_err();
+        assert!(!err.contains("fake"));
+        let mut h = hy_json();
+        h["remarks"] = json!("Приложение не поддерживается");
+        let g = parse_response(&json!([h, hy_json()]).to_string(), &headers).unwrap();
+        assert_eq!(g["notes"], 1);
+        assert_eq!(g["extracted"], 1);
+        headers.insert("x-hwid-not-supported", "true".parse().unwrap());
+        assert_eq!(
+            parse_response(&body, &headers).unwrap()["deviceRequired"],
+            true
+        );
+        headers.insert("x-hwid-limit", "true".parse().unwrap());
+        assert!(parse_response(&body, &headers)
+            .unwrap_err()
+            .contains("лимит"));
+    }
+
     #[test]
     fn xray_validates_generated_outbounds() {
         let Some(binary) = std::env::var_os("XRAY") else {
@@ -1192,6 +1587,7 @@ mod tests {
         };
         let links = [
             reality(),
+            packet_uri(),
             vmess_link(),
             "trojan://password@example.org:443".to_owned(),
             "trojan://password@example.org:443?type=grpc&serviceName=tunnel&sni=example.net"
@@ -1401,7 +1797,7 @@ mod tests {
             "https://[::ffff:127.0.0.1]",
             "https://169.254.169.254",
         ] {
-            let err = fetch(&format!("{location}/secret")).unwrap_err();
+            let err = fetch(&format!("{location}/secret"), false).unwrap_err();
             assert!(!err.contains("secret") && !err.contains("pass"));
         }
         for address in [

@@ -1,4 +1,4 @@
-SimpleVPN 0.3.3 - Windows x64 test build
+SimpleVPN 0.3.4 - Windows x64 test build
 The application code is licensed under GNU GPL v3. See COPYING.txt.
 The unmodified sing-box 1.13.21 release is an independent executable distributed
 with its upstream license in agent/core and source archive in agent/.

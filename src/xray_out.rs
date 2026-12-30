@@ -120,6 +120,7 @@ fn stream_settings(t: &Value, network: &str) -> Option<Value> {
                 t["path"].as_str()?,
                 t["host"].as_str()?,
                 t["mode"].as_str()?,
+                t.get("extra"),
             )?
         }
         _ => return None,

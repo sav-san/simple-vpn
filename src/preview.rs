@@ -1379,3 +1379,32 @@ fn glass_sidebar_can_dock_collapse_and_reopen_while_resizing() {
     app.click_label(&state, "Подключено");
     assert_eq!(app.actions, vec!["stop"]);
 }
+
+#[test]
+fn device_id_is_opt_in_for_each_import_and_never_part_of_a_link() {
+    let state = fixture(crate::now());
+    let data = Value::Null;
+    let site = "https://sub.ascella.agency/";
+    for mode in ["default", "opt-in", "replace"] {
+        let mut app = Preview::default();
+        app.frame(&state, &data, vec![], None);
+        app.click(&state, &data, pos2(32., 99.));
+        app.ui.receive("paste", json!(site));
+        for _ in 0..3 {
+            app.frame(&state, &data, vec![], None);
+        }
+        if mode != "default" {
+            app.click_label(&state, "Передавать ID этого ПК в Ascella");
+        }
+        if mode == "replace" {
+            app.ui.receive("paste", json!(site));
+        }
+        app.click_label(&state, "Добавить");
+        let expected = if mode == "opt-in" {
+            json!({"url":site,"deviceEnabled":true})
+        } else {
+            json!(site)
+        };
+        assert_eq!(app.imports, [expected]);
+    }
+}

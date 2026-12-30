@@ -365,6 +365,7 @@ pub struct Ui {
     import_links: VecDeque<String>,
     target: String,
     editor: String,
+    register_device: bool,
     route: String,
     youtube_bundle: Option<bool>,
     processes: V,
@@ -391,6 +392,7 @@ impl Ui {
     fn open(&mut self, dialog: &'static str) {
         self.dialog = dialog;
         self.editor.clear();
+        self.register_device = false;
         self.youtube_bundle = None;
         self.message.clear();
         self.autofocus = true;
@@ -424,6 +426,7 @@ impl Ui {
                     && data.is_string() =>
             {
                 self.editor = s(&data).to_owned();
+                self.register_device = false;
                 self.youtube_bundle = None;
                 self.message.clear();
             }
@@ -451,6 +454,11 @@ impl Ui {
                 self.notify("Подписка обновлена");
             }
             "refreshError" => self.notify(s(&data)),
+            "subscriptionDevice" => {
+                self.pending = false;
+                self.message =
+                    "Сохранено. Изменение действует со следующего обновления подписки.".into();
+            }
             "refreshHours" => self.pending = false,
             "killSwitch" => {
                 self.pending = false;
@@ -475,7 +483,11 @@ impl Ui {
                             "Добавлено серверов · {}",
                             list(&g["servers"]).len()
                         ));
-                        if ms(&g["extracted"]) > 0 || ms(&g["skipped"]) > 0 {
+                        if ms(&g["extracted"]) > 0
+                            || ms(&g["skipped"]) > 0
+                            || ms(&g["notes"]) > 0
+                            || g["deviceRequired"] == true
+                        {
                             self.target = s(&g["id"]).to_owned();
                             self.open("summary");
                         }

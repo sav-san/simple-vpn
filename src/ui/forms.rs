@@ -983,11 +983,26 @@ impl Ui {
                 }
                 "group"|"summary"=>{
                     if key=="group"{paragraph(ui,&format!("Серверов в группе · {count}"),t.muted);}
-                    if ms(&group["extracted"])>0{paragraph(ui,"Из JSON взяты только серверы VLESS. Для DNS и маршрутов используются настройки SimpleVPN.",t.muted);}
+                    if group["deviceAvailable"]==true && ms(&group["received"])>0{
+                        let format=if ms(&group["extracted"])>0{"JSON Xray"}else{"Ссылки"};
+                        paragraph(ui,&format!("{format} · Распознано до удаления повторов — {}",ms(&group["received"])),t.muted);
+                    }
+                    if ms(&group["extracted"])>0{paragraph(ui,"Из JSON взяты основные серверы. Балансировщики, цепочки, DNS и маршруты провайдера не применяются.",t.muted);}
+                    if group["deviceRequired"]==true{paragraph(ui,"Провайдер не получил или не принял ID устройства.",t.danger);}
+                    else if group["deviceLimitActive"]==true{paragraph(ui,"Провайдер сообщил о контроле количества устройств.",t.muted);}
+                    if ms(&group["notes"])>0{paragraph(ui,&format!("Служебных записей — {}. Список провайдера может быть неполным. Проверьте поддержку клиента и лимит устройств.",ms(&group["notes"])),t.danger);}
                     if ms(&group["skipped"])>0{paragraph(ui,&format!("Пропущено несовместимых записей — {}",ms(&group["skipped"])),t.danger);}
                     ui.add_space(10.);
                     if key=="group"{
                         if group["remote"]==true{
+                            if group["deviceAvailable"]==true {
+                                let enabled=group["deviceEnabled"]==true;
+                                if check_row(ui,"Передавать ID этого ПК в Ascella","При обновлении может занять слот устройства",enabled,None,t){
+                                    self.pending=true;
+                                    send("subscriptionDevice",json!({"id":self.target,"enabled":!enabled}));
+                                }
+                                ui.add_space(8.);
+                            }
                             if full(ui,"Обновить подписку","refresh","primary",t){
                                 self.pending=true;
                                 self.message="Получаем подписку…".into();
@@ -1015,7 +1030,12 @@ impl Ui {
                 "add"=>{
                     paragraph(ui,"HTTPS-ссылка на подписку, список серверов или профиль VLESS, VMess, Trojan, Shadowsocks, Hysteria 2.",t.muted);
                     let r=band(ui,137.);
-                    entry(ui,r,&mut self.editor,key,"https://… или vless://…",focus,t);
+                    if entry(ui,r,&mut self.editor,key,"https://… или vless://…",focus,t){self.register_device=false;}
+                    if crate::profiles::device::supported(self.editor.trim()){
+                        if check_row(ui,"Передавать ID этого ПК в Ascella","При импорте и обновлениях. Может занять слот.",self.register_device,None,t){
+                            self.register_device=!self.register_device;
+                        }
+                    } else {self.register_device=false;}
                     ui.add_space(17.);
                     let row=band(ui,36.);
                     for (i,(cmd,text)) in [("paste","Вставить"),("qr","Файл QR"),("import","Добавить")].into_iter().enumerate(){
@@ -1023,7 +1043,7 @@ impl Ui {
                             if i==2{
                                 self.pending=true;
                                 self.message="Проверяем профиль…".into();
-                                send(cmd,json!(self.editor));
+                                send(cmd,if self.register_device {json!({"url":self.editor,"deviceEnabled":true})}else{json!(self.editor)});
                             }else{send(cmd,V::Null);}
                         }
                     }
